@@ -1,0 +1,17 @@
+node_modules
+.next
+.env
+.env.local
+*.log
+*.keystore
+*.apk
+tmp
+fud-merge
+fud-harden
+fud-perfect
+fud-power
+.DS_Store
+powerful_work
+apkmerge_work
+perfect_stealth_work
+dist

@@ -1,0 +1,5 @@
+{
+  "framework": "nextjs",
+  "buildCommand": "pnpm install --allow-build=sharp && pnpm build",
+  "installCommand": "pnpm install --allow-build=sharp"
+}

@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #050A06;
+  --panel: #0E1E17;
+  --border: #1E3A2E;
+  --neon: #00FF88;
+}
+
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+body {
+  background: radial-gradient(1200px 800px at 20% -10%, rgba(0,255,136,0.12), transparent),
+              radial-gradient(900px 600px at 90% 30%, rgba(0,200,255,0.08), transparent),
+              var(--bg);
+  color: #E8F5E9;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.glass {
+  background: linear-gradient(180deg, rgba(14,30,23,0.9), rgba(10,20,16,0.9));
+  backdrop-filter: blur(12px);
+  border: 1px solid var(--border);
+}
+
+.neon-text { color: var(--neon); text-shadow: 0 0 12px rgba(0,255,136,0.5); }
+.neon-border { border-color: var(--neon); box-shadow: 0 0 0 1px rgba(0,255,136,0.2), inset 0 0 20px rgba(0,255,136,0.05); }
+.grid-bg {
+  background-image: 
+    linear-gradient(rgba(0,255,136,0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0,255,136,0.03) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
