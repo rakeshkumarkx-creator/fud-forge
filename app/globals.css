@@ -3,10 +3,10 @@
 @tailwind utilities;
 
 :root {
-  --bg: #050A06;
-  --panel: #0E1E17;
-  --border: #1E3A2E;
-  --neon: #00FF88;
+  --bg: #07080C;
+  --panel: #0E1117;
+  --border: #27272A;
+  --neon: #EF4444;
 }
 
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
@@ -14,24 +14,25 @@
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 
 body {
-  background: radial-gradient(1200px 800px at 20% -10%, rgba(0,255,136,0.12), transparent),
-              radial-gradient(900px 600px at 90% 30%, rgba(0,200,255,0.08), transparent),
+  background: radial-gradient(900px 550px at 15% -10%, rgba(239,68,68,0.14), transparent),
+              radial-gradient(800px 500px at 90% 25%, rgba(14,165,233,0.08), transparent),
               var(--bg);
-  color: #E8F5E9;
+  color: #F8FAFC;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .glass {
-  background: linear-gradient(180deg, rgba(14,30,23,0.9), rgba(10,20,16,0.9));
+  background: linear-gradient(180deg, rgba(17,20,28,0.96), rgba(11,13,18,0.96));
   backdrop-filter: blur(12px);
-  border: 1px solid var(--border);
+  border: 1.5px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
-.neon-text { color: var(--neon); text-shadow: 0 0 12px rgba(0,255,136,0.5); }
-.neon-border { border-color: var(--neon); box-shadow: 0 0 0 1px rgba(0,255,136,0.2), inset 0 0 20px rgba(0,255,136,0.05); }
+.neon-text { color: #F87171; text-shadow: 0 0 12px rgba(239,68,68,0.45); }
+.neon-border { border-color: #EF4444; box-shadow: 0 0 0 1px rgba(239,68,68,0.3); }
 .grid-bg {
-  background-image: 
-    linear-gradient(rgba(0,255,136,0.03) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(0,255,136,0.03) 1px, transparent 1px);
-  background-size: 32px 32px;
+  background-image:
+    linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px);
+  background-size: 28px 28px;
 }
