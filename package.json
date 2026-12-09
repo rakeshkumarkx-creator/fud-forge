@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "next dev -p 8765 -H 127.0.0.1",
     "build": "next build",
-    "start": "next start -p 8765 -H 127.0.0.1",
+    "start": "next start -p ${PORT:-8765} -H 0.0.0.0",
+    "start:railway": "next start -p ${PORT:-3000} -H 0.0.0.0",
     "live": "next start -p 8765 -H 127.0.0.1",
     "lint": "next lint",
     "postinstall": "echo postinstall ok"

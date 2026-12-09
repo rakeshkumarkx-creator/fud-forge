@@ -1,0 +1,16 @@
+# Nixpacks config for Railway (alternative to Dockerfile if you use nixpacks builder)
+[phases.setup]
+nixPkgs = ["openjdk21", "python3", "nodejs_20"]
+
+[phases.install]
+cmds = ["npm install -g pnpm@9", "pnpm install --allow-build=sharp"]
+
+[phases.build]
+cmds = ["pnpm build"]
+
+[start]
+cmd = "pnpm exec next start -p $PORT -H 0.0.0.0"
+
+[variables]
+NODE_ENV = "production"
+TMPDIR = "/tmp"
