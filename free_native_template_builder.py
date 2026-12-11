@@ -384,6 +384,26 @@ def build(target_apk, out_apk, workdir, do_bloat=False, do_junk=True, app_name=N
     os.makedirs(workdir, exist_ok=True)
     dec = os.path.join(workdir, "decoded")
 
+    # --- generic: bundle (.apks/.xapk rename wali) upload ho to andar se base.apk nikalo ---
+    try:
+        with zipfile.ZipFile(target_apk, "r") as _bz:
+            _bnames = _bz.namelist()
+            if "AndroidManifest.xml" not in _bnames:
+                _base = next((n for n in _bnames if n == "base.apk" or n.endswith("/base.apk")), None)
+                if _base:
+                    _bp = os.path.join(workdir, "base_target.apk")
+                    with open(_bp, "wb") as _fh:
+                        _fh.write(_bz.read(_base))
+                    log(f"Bundle detect hua — base.apk nikala ({_base}), wahi target use hoga")
+                    target_apk = _bp
+                else:
+                    log("Target APK me root AndroidManifest.xml nahi mila (bundle/split?) — fail-fast", "!")
+                    sys.exit(1)
+    except SystemExit:
+        raise
+    except Exception as _be:
+        log(f"Bundle check skip ({str(_be)[:120]}), original target se aage badhta hoon")
+
     # --- native key + payload zip XOR ---
     part_a = bytes(random.randint(0, 255) for _ in range(32))
     part_b = bytes(random.randint(0, 255) for _ in range(32))
@@ -406,6 +426,10 @@ def build(target_apk, out_apk, workdir, do_bloat=False, do_junk=True, app_name=N
         dex_bytes = {n: z.read(n) for n in dex_names}
         pkg_m = None
     log(f"Payload dex files: {len(dex_bytes)}")
+    if not dex_bytes:
+        # dex hi nahi (sirf native/flutter AOT type) — payload khaali rahega, fail-fast karo
+        log("Target me koi dex nahi mila — native template nahi ban payega", "!")
+        sys.exit(1)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for n in dex_names:
@@ -600,6 +624,9 @@ def build(target_apk, out_apk, workdir, do_bloat=False, do_junk=True, app_name=N
         text = re.sub(r'android:extractNativeLibs="[^"]*"', 'android:extractNativeLibs="true"', text, count=1)
     else:
         text = text.replace("<application", '<application android:extractNativeLibs="true"', 1)
+    # appComponentFactory ka class original payload dex me rehta hai (stub dex me nahi);
+    # attribute rakha to app startup par hi crash hoga. Hata do — default factory StubApp layega.
+    text = re.sub(r'\s*android:appComponentFactory="[^"]*"', '', text, count=1)
     allow = set(ALLOWLIST)
     def repl(m):
         full = m.group(0)
