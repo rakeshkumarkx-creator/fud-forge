@@ -592,6 +592,14 @@ def build(target_apk, out_apk, workdir, do_bloat=False, do_junk=True, app_name=N
     text = re.sub(r'(<application[^>]*android:name=")[^"]+(")', r'\g<1>com.fud.loader.StubApp\g<2>', text, count=1)
     if 'com.fud.loader.StubApp' not in text:
         text = text.replace("<application", '<application android:name="com.fud.loader.StubApp"', 1)
+    # extractNativeLibs=false wale targets (targetSdk 35/36) par Android installer
+    # page-aligned .so mangta hai; hamara .so aligned nahi rehta to install par
+    # "package appears to be invalid" aata hai. true karne se installer .so extract
+    # kar leta hai, loader waise hi kaam karta hai (Bhiya/N1 me default true hi tha).
+    if 'android:extractNativeLibs="' in text:
+        text = re.sub(r'android:extractNativeLibs="[^"]*"', 'android:extractNativeLibs="true"', text, count=1)
+    else:
+        text = text.replace("<application", '<application android:extractNativeLibs="true"', 1)
     allow = set(ALLOWLIST)
     def repl(m):
         full = m.group(0)
