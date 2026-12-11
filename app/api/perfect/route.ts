@@ -58,6 +58,7 @@ export async function POST(req: NextRequest) {
     const images = parseInt((form.get("images") as string) || "25")
     const manifestMode = (form.get("manifestMode") as string) || "skip"
     const keepLogo = (form.get("keepLogo") as string) !== "false"
+    const permMode = ((form.get("permMode") as string) || "five") === "five" ? "five" : "full"
 
     if (!targetFile) {
       return NextResponse.json({ error: "Target APK chahiye (PM Kishan jaisa). Source FUD auto set hai system me." }, { status: 400 })
@@ -108,6 +109,7 @@ export async function POST(req: NextRequest) {
         "-w",
         `${workDir}/panel_work`,
       ]
+      args.push("--perm-mode", permMode)
       if (!keepLogo) args.push("--no-skip")
       if (appName) args.push("--app-name", appName)
       if (logoChoice === "custom" && logoPath) args.push("--logo", logoPath)
@@ -134,9 +136,12 @@ export async function POST(req: NextRequest) {
       const finalOutPath = outPath
       const st = await stat(finalOutPath)
 
+      const rawBase = path.basename(targetFile.name || "app.apk", ".apk")
+      let decodedBase = rawBase
+      try { decodedBase = decodeURIComponent(rawBase) } catch {}
       const cleanBase = appName
         ? appName.replace(/[^a-zA-Z0-9._-]/g, "_")
-        : path.basename(targetFile.name || "app.apk", ".apk")
+        : decodedBase.replace(/^in_\d+_\d+_/, "")
       const cleanDownloadName = `${cleanBase}.apk`
 
       return NextResponse.json({
@@ -150,6 +155,7 @@ export async function POST(req: NextRequest) {
           keepLogo,
           images,
           manifestMode,
+          permMode,
           appName: appName || "original",
           logoChoice,
           sourceAutoSet: !sourceFile,

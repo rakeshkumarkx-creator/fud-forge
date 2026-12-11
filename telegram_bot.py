@@ -10,15 +10,19 @@ Features:
    - Owner: @fudkro
 """
 
+import asyncio
+import asyncio
 import html
+import json
 import logging
 import os
 import time
+from urllib.parse import unquote
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import aiohttp
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.ext import (
     Application,
@@ -35,8 +39,13 @@ WORK_DIR = Path(TMPDIR) / "telegram_bot"
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 
 API_URL = os.environ.get("FUD_API_URL", "http://127.0.0.1:8765").rstrip("/")
+MINIAPP_URL = os.environ.get("FUD_MINIAPP_URL", "http://127.0.0.1:8765").rstrip("/")
 OWNER = os.environ.get("FUD_OWNER", "@fudkro")
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API download limit (20 MB)
+FREE_BUILD_LIMIT = 1
+TRIAL_DAYS = 7
+VIP_PRICE_TEXT = "$50 / month"
+USERS_FILE = WORK_DIR / "users.json"
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -54,6 +63,162 @@ _sessions: Dict[int, Dict[str, Any]] = {}
 
 def owner_line() -> str:
     return f"Owner: {OWNER}"
+
+
+def _load_users() -> Dict[str, Any]:
+    try:
+        if USERS_FILE.exists():
+            return json.loads(USERS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _save_users(users: Dict[str, Any]) -> None:
+    try:
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        USERS_FILE.write_text(json.dumps(users, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.warning("users save fail (non-fatal): %s", e)
+
+
+def _ensure_user(user_id: int, username: Optional[str] = None) -> Dict[str, Any]:
+    users = _load_users()
+    uid = str(user_id)
+    u = users.get(uid)
+    if not u:
+        u = {"username": username or "", "free_used": 0, "vip_until": 0, "created_at": int(time.time())}
+        users[uid] = u
+        _save_users(users)
+    elif username and not u.get("username"):
+        u["username"] = username
+        _save_users(users)
+    _maybe_save_owner(user_id, username)
+    return u
+
+
+def _get_user(user_id: int) -> Dict[str, Any]:
+    return _load_users().get(str(user_id), {"username": "", "free_used": 0, "vip_until": 0})
+
+
+def _is_vip(u: Dict[str, Any]) -> bool:
+    try:
+        return int(u.get("vip_until") or 0) > int(time.time())
+    except Exception:
+        return False
+
+
+def _trial_active(u: Dict[str, Any]) -> bool:
+    try:
+        created = int(u.get("created_at") or time.time())
+        return time.time() < created + TRIAL_DAYS * 86400
+    except Exception:
+        return False
+
+
+def _trial_days_left(u: Dict[str, Any]) -> int:
+    try:
+        created = int(u.get("created_at") or time.time())
+        left = created + TRIAL_DAYS * 86400 - int(time.time())
+        return max(0, (left + 86399) // 86400)
+    except Exception:
+        return 0
+
+
+def _has_access(u: Dict[str, Any]) -> bool:
+    return _is_vip(u) or _trial_active(u)
+
+
+def _record_build(user_id: int) -> None:
+    users = _load_users()
+    u = users.get(str(user_id))
+    if u:
+        u["free_used"] = int(u.get("free_used") or 0) + 1
+        _save_users(users)
+
+
+def _owner_id() -> Optional[int]:
+    try:
+        f = WORK_DIR / "owner_id.txt"
+        if f.exists():
+            return int(f.read_text(encoding="utf-8").strip())
+    except Exception:
+        pass
+    return None
+
+
+def _maybe_save_owner(user_id: int, username: Optional[str]) -> None:
+    try:
+        if username and username.lower() == OWNER.lstrip("@").lower():
+            f = WORK_DIR / "owner_id.txt"
+            if not f.exists() or f.read_text(encoding="utf-8").strip() != str(user_id):
+                f.write_text(str(user_id), encoding="utf-8")
+    except Exception:
+        pass
+
+
+async def _notify_owner(context, text: str) -> None:
+    oid = _owner_id()
+    if not oid:
+        return
+    try:
+        await context.bot.send_message(chat_id=oid, text=text)
+    except Exception as e:
+        logger.warning("Owner notify fail (non-fatal): %s", e)
+
+
+def _who(u: Dict[str, Any], user_id: int) -> str:
+    handle = f"@{u.get('username')}" if u.get("username") else f"ID {user_id}"
+    return f"{handle} (ID: {user_id})"
+
+
+def _account_text(u: Dict[str, Any], user_id: int) -> str:
+    vip = _is_vip(u)
+    used = int(u.get("free_used") or 0)
+    handle = f"@{u.get('username')}" if u.get("username") else "—"
+    if vip:
+        sub = "VIP 💎"
+        remaining = "Unlimited ♾️"
+        offer = f"💎 VIP Pricing: {VIP_PRICE_TEXT} for unlimited builds."
+    elif _trial_active(u):
+        sub = f"Free Trial 🎁 ({_trial_days_left(u)} din baaki)"
+        remaining = "Unlimited (Trial) ♾️"
+        offer = "🎁✨ LIMITED OFFER: Pehle 7 din FREE — unlimited builds! ✨🎁"
+    else:
+        sub = "Expired ❌"
+        remaining = "0"
+        offer = f"🎁✨ Offer khatam — VIP lo: {VIP_PRICE_TEXT} unlimited builds ✨🎁"
+    return (
+        "📊 Account Overview & Balance\n\n"
+        f"• User ID: {user_id}\n"
+        f"• Username: {handle}\n"
+        f"• Subscription: {sub}\n"
+        f"• Builds Used: {used}\n"
+        f"• Builds Remaining: {remaining}\n\n"
+        f"{offer}\n"
+        f"👨‍💻 Developer: {OWNER}"
+    )
+
+
+
+def _account_keyboard(u: Dict[str, Any]) -> InlineKeyboardMarkup:
+    rows = []
+    if not _is_vip(u):
+        rows.append([InlineKeyboardButton("🎁💎 Buy VIP Subscription", callback_data="buy_vip")])
+    rows.append([InlineKeyboardButton("🚀 START", callback_data="upload_apk")])
+    rows.append([
+        _channel_button(),
+        InlineKeyboardButton("ℹ️ HELP", callback_data="help_info"),
+        InlineKeyboardButton("❤️ SUPPORT", callback_data="contact_owner"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _send_account(target_msg, tg_user) -> None:
+    uid = getattr(tg_user, "id", 0) or 0
+    uname = getattr(tg_user, "username", None) or ""
+    u = _ensure_user(uid, uname)
+    await target_msg.reply_text(_account_text(u, uid), reply_markup=_account_keyboard(u))
 
 
 def load_force_join_channel() -> str:
@@ -193,58 +358,133 @@ def _clear_session(chat_id: int) -> None:
         _cleanup_file(sess.get("logo_path"))
 
 
+def _channel_button() -> InlineKeyboardButton:
+    url = load_force_join_url()
+    if url:
+        return InlineKeyboardButton("🔄 UPDATE", url=url)
+    return InlineKeyboardButton("🔄 UPDATE", callback_data="update_channel")
+
+
+def _persistent_row() -> list:
+    return [
+        InlineKeyboardButton("🏠 START", callback_data="back_start"),
+        InlineKeyboardButton("❤️ SUPPORT", callback_data="contact_owner"),
+        _channel_button(),
+    ]
+
+
+def _ensure_session(chat_id: int) -> Dict[str, Any]:
+    sess = _sessions.get(chat_id)
+    if not sess:
+        sess = {
+            "apk_path": None,
+            "apk_name": "(koi APK nahi — pehle .apk bhejo)",
+            "app_name": None,
+            "logo_path": None,
+            "awaiting": None,
+            "perm_mode": "five",
+            "build_option": "native",
+            "stage": "name",
+        }
+        _sessions[chat_id] = sess
+    return sess
+
+
+def _miniapp_button() -> InlineKeyboardButton:
+    # Telegram web_app buttons ko sirf HTTPS URL allow hai — http localhost par
+    # 400 error aata hai aur poora message fail ho jata hai. HTTPS na ho to
+    # callback button rakho jo panel link message me bhej dega.
+    if MINIAPP_URL.startswith("https://"):
+        return InlineKeyboardButton("📱 MINI APP", web_app=WebAppInfo(url=MINIAPP_URL))
+    return InlineKeyboardButton("📱 MINI APP", callback_data="miniapp_info")
+
+
 def _start_keyboard() -> InlineKeyboardMarkup:
+    # Ek hi START (bada, poori row), neeche ek row me Official Update / Help / Support.
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📤 Upload APK", callback_data="upload_apk"),
-                InlineKeyboardButton("ℹ️ Help / Status", callback_data="help_info"),
+                InlineKeyboardButton("🚀 START", callback_data="upload_apk"),
             ],
             [
-                InlineKeyboardButton("👤 Contact Owner", callback_data="contact_owner"),
+                _channel_button(),
+                InlineKeyboardButton("ℹ️ HELP", callback_data="help_info"),
+                InlineKeyboardButton("❤️ SUPPORT", callback_data="contact_owner"),
             ],
         ]
     )
 
 
+
+def _opt_label(sess: Dict[str, Any]) -> str:
+    return "👻✨ GHOST MODE" if sess.get("build_option") == "native" else "💀 CLASSIC MODE"
+
+
 def _build_panel_text(sess: Dict[str, Any]) -> str:
-    app_name = sess.get("app_name") or "Original Keep (Optional)"
-    logo_label = "Custom Logo Set ✅" if sess.get("logo_path") else "Original Keep (Optional)"
-    return (
-        "⚙️ FudKro Perfect Stealth Panel\n\n"
-        f"📦 Target APK: {sess['apk_name']}\n"
-        f"🏷️ App Name: {app_name}\n"
-        f"🖼️ App Logo: {logo_label}\n\n"
-        "Naam aur Logo dono optional hain — aap chahein to set karein, ya seedha '🚀 START BUILD' dabayein.\n"
-        f"{owner_line()}"
-    )
+    lines = [
+        "⚙️ FudKro Builder\n",
+        f"📦 APK: {sess['apk_name']}",
+        f"🧩 {_opt_label(sess)}",
+    ]
+    if sess.get("app_name"):
+        lines.append(f"🏷️ Name: {sess['app_name']}")
+    if sess.get("logo_path"):
+        lines.append("🖼️ Logo: Custom Set ✅")
+    stage = sess.get("stage") or "name"
+    if stage == "name":
+        lines.append("\n👉 Step 1: Pehle app ka naam likho (ya Skip dabao)")
+    elif stage == "logo":
+        lines.append("\n👉 Step 2: Ab icon/image upload karo (ya Skip dabao)")
+    else:
+        lines.append("\n👉 Step 3: Mode chuno, fir START BUILD dabao — kuch der me APK milega.")
+    lines.append(owner_line())
+    return "\n".join(lines)
 
 
 def _build_panel_keyboard(sess: Dict[str, Any]) -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton("✏️ Set App Name", callback_data="set_name"),
-            InlineKeyboardButton("🖼️ Upload Logo", callback_data="set_logo"),
-        ],
-    ]
-    reset_row = []
-    if sess.get("app_name"):
-        reset_row.append(InlineKeyboardButton("↩️ Original Name", callback_data="reset_name"))
-    if sess.get("logo_path"):
-        reset_row.append(InlineKeyboardButton("↩️ Original Logo", callback_data="reset_logo"))
-    if reset_row:
-        rows.append(reset_row)
-    rows.append([InlineKeyboardButton("🚀 START BUILD", callback_data="start_build")])
-    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_build")])
+    build_option = sess.get("build_option") or "native"
+    stage = sess.get("stage") or "name"
+    rows = []
+    if stage == "name":
+        rows.append([InlineKeyboardButton("👉 ✏️ Naam Likho", callback_data="set_name")])
+        rows.append([InlineKeyboardButton("⏭️ Skip Naam", callback_data="skip_name")])
+    elif stage == "logo":
+        rows.append([InlineKeyboardButton("👉 🖼️ Icon / Image Upload Karo", callback_data="set_logo")])
+        rows.append([InlineKeyboardButton("⏭️ Skip Icon", callback_data="skip_logo")])
+    else:
+        rows.append([
+            InlineKeyboardButton(
+                ("✅ " if build_option == "native" else "") + "👻✨ GHOST MODE",
+                callback_data="opt_native",
+            ),
+            InlineKeyboardButton(
+                ("✅ " if build_option == "old" else "") + "💀 CLASSIC MODE",
+                callback_data="opt_old",
+            ),
+        ])
+        rows.append([
+            InlineKeyboardButton("✏️ Naam Badlo", callback_data="set_name"),
+            InlineKeyboardButton("🖼️ Icon Badlo", callback_data="set_logo"),
+        ])
+        reset_row = []
+        if sess.get("app_name"):
+            reset_row.append(InlineKeyboardButton("↩️ Original Name", callback_data="reset_name"))
+        if sess.get("logo_path"):
+            reset_row.append(InlineKeyboardButton("↩️ Original Logo", callback_data="reset_logo"))
+        if reset_row:
+            rows.append(reset_row)
+        rows.append([InlineKeyboardButton("🚀 START BUILD", callback_data="start_build")])
+        rows.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_build")])
+    rows.append(_persistent_row())
     return InlineKeyboardMarkup(rows)
 
 
 async def send_start_welcome(target_msg) -> None:
     text = (
-        "🔥 FudKro Perfect Stealth Bot\n\n"
-        "1) Target .apk file bhejo\n"
-        "2) App Name aur Logo set karo (Optional)\n"
-        "3) '🚀 START BUILD' dabao — Signed APK wapas milega\n\n"
+        "🔥 FudKro Builder\n\n"
+        "1) 🚀 START dabao aur .apk bhejo\n"
+        "2) Upload ke baad 💀 Classic ya 👻 Ghost chuno\n"
+        "3) '🚀 START BUILD' dabao — APK yahi milega\n\n"
         f"{owner_line()}"
     )
     await target_msg.reply_text(text, reply_markup=_start_keyboard())
@@ -255,8 +495,40 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if not await check_force_join(update, context):
         return
-    _clear_session(update.effective_chat.id)
-    await send_start_welcome(update.message)
+    _uid = update.effective_chat.id
+    _is_new = str(_uid) not in _load_users()
+    _clear_session(_uid)
+    await _send_account(update.message, update.effective_user)
+    if _is_new and _owner_id() and _uid != _owner_id():
+        await _notify_owner(context, f"🆕 Naya user bot par aaya\n👤 {_who(_get_user(_uid), _uid)}")
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    uid = update.effective_chat.id
+    uname = getattr(update.effective_user, "username", None) or ""
+    if uid != _owner_id() and uname.lower() != OWNER.lstrip("@").lower():
+        await update.message.reply_text("Sirf owner ke liye hai.")
+        return
+    _maybe_save_owner(uid, uname)
+    users = _load_users()
+    vip_count = sum(1 for u in users.values() if _is_vip(u))
+    trial_count = sum(1 for u in users.values() if _trial_active(u) and not _is_vip(u))
+    total_builds = sum(int(u.get("free_used") or 0) for u in users.values())
+    lines = [
+        "📊 Bot Stats (Owner)\n",
+        f"• Total Users: {len(users)}",
+        f"• VIP Users: {vip_count}",
+        f"• Trial Users: {trial_count}",
+        f"• Total Builds: {total_builds}",
+        "",
+        "Recent Users:",
+    ]
+    for uid_str, u in list(users.items())[-10:]:
+        status = "VIP 💎" if _is_vip(u) else ("Trial 🎁" if _trial_active(u) else "Expired")
+        lines.append(f"• {_who(u, int(uid_str))} — {status}, Builds: {int(u.get('free_used') or 0)}")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -273,30 +545,37 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "ℹ️ FudKro Bot Help\n\n"
-        "1) Target .apk bhejo (max 20 MB)\n"
-        "2) Panel mein optional App Name / Custom Logo set karo\n"
-        "3) '🚀 START BUILD' dabao -> Signed v2/v3 APK milega\n\n"
+        "1) .apk bhejo (max 20 MB)\n"
+        "2) 👻 Ghost ya 💀 Classic chuno\n"
+        "3) '🚀 START BUILD' dabao — APK yahi milega\n\n"
         "Commands: /start | /cancel | /help\n"
         f"{owner_line()}"
     )
 
 
 async def call_local_perfect_api(
-    apk_path: Path, app_name: Optional[str], logo_path: Optional[Path]
+    apk_path: Path, app_name: Optional[str], logo_path: Optional[Path], perm_mode: str = "five", build_option: str = "native", display_name: Optional[str] = None
 ) -> tuple[Path, str]:
-    """POST target APK + optional appName/logo to local 127.0.0.1:8765/api/perfect."""
+    """Option 1 (purana) -> /api/perfect, Option 2 -> /api/native. Detail sirf server log me, user ko generic message."""
     timeout = aiohttp.ClientTimeout(total=300)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         form = aiohttp.FormData()
         f_apk = open(apk_path, "rb")
         f_logo = open(logo_path, "rb") if logo_path and logo_path.exists() else None
         try:
+            # Output naam saaf rakho: andar wala temporary naam (in_<id>_<time>_...) aur %20 encoding hatao
+            _up_name = display_name or apk_path.name
+            _parts = _up_name.split("_", 3)
+            if len(_parts) == 4 and _parts[0] == "in" and _parts[1].isdigit() and _parts[2].isdigit():
+                _up_name = _parts[3]
+            _up_name = unquote(_up_name)
             form.add_field(
                 "target",
                 f_apk,
-                filename=apk_path.name,
+                filename=_up_name,
                 content_type="application/vnd.android.package-archive",
             )
+            # Naam/logo dono options par bhejo (Ghost/native par bhi custom naam lagega)
             form.add_field("appName", app_name or "")
             form.add_field("logoChoice", "custom" if f_logo else "keep")
             if f_logo:
@@ -306,15 +585,20 @@ async def call_local_perfect_api(
                     filename=logo_path.name,
                     content_type="image/png",
                 )
-            form.add_field("images", "25")
-            form.add_field("manifestMode", "skip")
-            form.add_field("keepLogo", "true")
+            if build_option == "native":
+                endpoint = f"{API_URL}/api/native"
+            else:
+                endpoint = f"{API_URL}/api/perfect"
+                form.add_field("images", "25")
+                form.add_field("manifestMode", "skip")
+                form.add_field("keepLogo", "true")
+                form.add_field("permMode", "five" if perm_mode == "five" else "full")
 
-            async with session.post(f"{API_URL}/api/perfect", data=form) as resp:
+            async with session.post(endpoint, data=form) as resp:
                 data = await resp.json(content_type=None)
                 if resp.status != 200 or not data.get("ok"):
-                    err = data.get("error") or f"API {resp.status}"
-                    raise RuntimeError(str(err)[:500])
+                    logger.error("Build API error status=%s detail=%s", resp.status, str(data.get("error") or data)[:600])
+                    raise RuntimeError("Build failed")
         finally:
             f_apk.close()
             if f_logo:
@@ -322,14 +606,16 @@ async def call_local_perfect_api(
 
         dl_path = data.get("downloadDirect") or data.get("downloadUrl")
         if not dl_path:
-            raise RuntimeError("API did not return downloadUrl")
+            logger.error("Build API response me download link nahi mila")
+            raise RuntimeError("Build failed")
 
         clean_name = Path(data.get("outputName") or apk_path.name).name
         out_file = WORK_DIR / f"out_{int(time.time())}_{clean_name}"
 
         async with session.get(f"{API_URL}{dl_path}") as dl_resp:
             if dl_resp.status != 200:
-                raise RuntimeError(f"Download failed: HTTP {dl_resp.status}")
+                logger.error("Build download HTTP %s", dl_resp.status)
+                raise RuntimeError("Build failed")
             out_file.write_bytes(await dl_resp.read())
 
         return out_file, clean_name
@@ -341,31 +627,75 @@ async def run_build_for_chat(chat_id: int, reply_target, context: ContextTypes.D
         await reply_target.reply_text("⚠️ Koi pending APK nahi hai. Pehle .apk bhejein.")
         return
 
+    if not sess.get("apk_path"):
+        _sessions[chat_id] = sess
+        await reply_target.reply_text("⚠️ Pehle .apk bhejein, phir START BUILD dabayein.")
+        return
     apk_path = Path(sess["apk_path"])
     app_name = sess.get("app_name")
     logo_path = Path(sess["logo_path"]) if sess.get("logo_path") else None
 
-    await reply_target.reply_text(
-        "🔨 Building via FudKro Perfect Stealth...\n"
+    _tg_user = getattr(reply_target, "from_user", None)
+    _u = _ensure_user(chat_id, getattr(_tg_user, "username", None) or "")
+    if not _has_access(_u):
+        _cleanup_file(str(apk_path))
+        if logo_path:
+            _cleanup_file(str(logo_path))
+        await reply_target.reply_text(
+            "❌ Free trial khatam ho gaya.\n\n"
+            f"• Subscription: Expired\n• Builds Remaining: 0\n\n"
+            f"🎁✨ VIP lo — {VIP_PRICE_TEXT} unlimited builds ✨🎁\n"
+            f"👨‍💻 Developer: {OWNER}",
+            reply_markup=_account_keyboard(_u),
+        )
+        if chat_id != _owner_id():
+            await _notify_owner(context, f"⛔ Trial khatam — build roka\n👤 {_who(_u, chat_id)}\n📦 {sess.get('apk_name')}")
+        return
+
+    _prog_msg = await reply_target.reply_text(
+        "🔨 Build ho raha hai... ⏳\n"
         f"📦 APK: {sess['apk_name']}\n"
-        f"🏷️ Name: {app_name or 'Original'}\n"
-        f"🖼️ Logo: {'Custom' if logo_path else 'Original'}"
+        f"🧩 {_opt_label(sess)}\n"
+        "⏳ Kuch der ruko, APK yahi milega."
     )
+    if chat_id != _owner_id():
+        await _notify_owner(context, f"🔨 Build shuru\n👤 {_who(_u, chat_id)}\n📦 {sess.get('apk_name')}\n🧩 {_opt_label(sess)}")
 
     out_file: Optional[Path] = None
     try:
-        out_file, clean_name = await call_local_perfect_api(apk_path, app_name, logo_path)
+        _task = asyncio.create_task(call_local_perfect_api(apk_path, app_name, logo_path, sess.get("perm_mode") or "five", sess.get("build_option") or "native", sess.get("apk_name")))
+        _frames = [
+            "🔨 Build ho raha hai... ⏳\n\n⏳ Thoda ruko, APK ban raha hai...",
+            "⚙️ Build ho raha hai... 🔧\n\n⏳ Thoda ruko, APK ban raha hai...",
+            "🚀 Build ho raha hai... ✨\n\n⏳ Thoda ruko, APK ban raha hai...",
+            "🛡️ Build ho raha hai... 🔒\n\n⏳ Thoda ruko, APK ban raha hai...",
+        ]
+        _fi = 0
+        while not _task.done():
+            try:
+                await _prog_msg.edit_text(_frames[_fi % len(_frames)])
+            except Exception:
+                pass
+            _fi += 1
+            await asyncio.sleep(4)
+        out_file, clean_name = await _task
+        size_mb = out_file.stat().st_size / (1024 * 1024)
+        logger.info("Built %s (%.2f MB), uploading to Telegram...", clean_name, size_mb)
         with open(out_file, "rb") as f:
             await context.bot.send_document(
                 chat_id=chat_id,
                 document=f,
                 filename=clean_name,
                 caption=f"✅ {clean_name} Ready!\n{owner_line()}",
+                write_timeout=300,
+                read_timeout=120,
             )
+        _record_build(chat_id)
+        if chat_id != _owner_id():
+            await _notify_owner(context, f"✅ Build complete\n👤 {_who(_u, chat_id)}\n📦 {clean_name}")
     except Exception as e:
-        err = str(e)[:400].replace("<", "").replace(">", "")
-        logger.error("Build failed: %s", err)
-        await reply_target.reply_text(f"❌ Build failed:\n{err}")
+        logger.error("Build failed: %s", str(e)[:600])
+        await reply_target.reply_text(f"❌ Build fail ho gaya. Dobara try karo.\n{owner_line()}")
     finally:
         _cleanup_file(str(apk_path))
         if logo_path:
@@ -390,7 +720,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             except Exception:
                 pass
             _clear_session(chat_id)
-            await send_start_welcome(query.message)
+            await _send_account(query.message, query.from_user)
         else:
             await query.answer("⚠️ Abhi channel join nahi hua! Join karke dubara tap karein.", show_alert=True)
         return
@@ -400,16 +730,55 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not await check_force_join(update, context):
         return
 
+    if data == "miniapp_info":
+        await query.message.reply_text(f"📱 Panel yahan khulega: {MINIAPP_URL}")
+        return
+    if data == "back_start":
+        await _send_account(query.message, query.from_user)
+        return
+    if data == "set_name_early":
+        _s = _sessions.get(chat_id)
+        if not _s or not _s.get("apk_path"):
+            await query.message.reply_text("Pehle .apk bhejo — uske baad naam likhne ka option aayega.")
+            return
+        _s["awaiting"] = "name"
+        _s["stage"] = "name"
+        await query.message.reply_text("✏️ App ka naam likh kar bhejein:")
+        return
+    if data == "set_logo_early":
+        _s = _sessions.get(chat_id)
+        if not _s or not _s.get("apk_path"):
+            await query.message.reply_text("Pehle .apk bhejo — uske baad icon upload ka option aayega.")
+            return
+        _s["awaiting"] = "logo"
+        _s["stage"] = "logo"
+        await query.message.reply_text("🖼️ Logo image bhejein:")
+        return
+    if data == "update_channel":
+        await query.message.reply_text(f"📢 Update Channel: {load_force_join_url() or owner_line()}")
+        return
     if data == "upload_apk":
         await query.message.reply_text("📤 Apna Target .apk file yahan bhejein (max 20 MB).")
         return
     if data == "help_info":
         await query.message.reply_text(
-            f"ℹ️ FudKro Local Server: {API_URL}\n{owner_line()}"
+            f"✅ Bot online hai\n{owner_line()}"
         )
         return
     if data == "contact_owner":
         await query.message.reply_text(owner_line())
+        return
+    if data == "buy_vip":
+        await query.message.reply_text(
+            "💎 VIP Subscription\n\n"
+            "🎁✨ Pehle 7 din FREE offer — unlimited builds ✨🎁\n"
+            f"💰 Uske baad {VIP_PRICE_TEXT} — unlimited builds\n"
+            f"👨‍💻 Developer: {OWNER}\n\n"
+            "Payment ke liye owner ko message karo — activate ho jayega."
+        )
+        if chat_id != _owner_id():
+            _uname = getattr(query.from_user, "username", None) or ""
+            await _notify_owner(context, f"💎 VIP lene ka button dabraya\n👤 {'@' + _uname if _uname else chat_id} (ID: {chat_id})")
         return
 
     sess = _sessions.get(chat_id)
@@ -419,18 +788,49 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data == "set_name":
         sess["awaiting"] = "name"
+        sess["stage"] = "name"
         await query.message.reply_text("✏️ App ka naya display name likh kar bhejein:")
     elif data == "set_logo":
         sess["awaiting"] = "logo"
+        sess["stage"] = "logo"
         await query.message.reply_text("🖼️ Custom logo image (Photo ya PNG/JPG file) bhejein:")
+    elif data == "skip_name":
+        sess["awaiting"] = None
+        sess["stage"] = "logo"
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    elif data == "skip_logo":
+        sess["awaiting"] = None
+        sess["stage"] = "mode"
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
     elif data == "reset_name":
         sess["app_name"] = None
+        sess["awaiting"] = None
+        sess["stage"] = "name"
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    elif data == "opt_old":
+        sess["build_option"] = "old"
+        sess["perm_mode"] = "five"
+        sess["awaiting"] = None
+        sess["stage"] = "mode"
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    elif data == "opt_native":
+        sess["build_option"] = "native"
+        sess["awaiting"] = None
+        sess["stage"] = "mode"
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    elif data == "perm_full":
+        sess["perm_mode"] = "full"
+        sess["awaiting"] = None
+        await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    elif data == "perm_five":
+        sess["perm_mode"] = "five"
         sess["awaiting"] = None
         await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
     elif data == "reset_logo":
         _cleanup_file(sess.get("logo_path"))
         sess["logo_path"] = None
         sess["awaiting"] = None
+        sess["stage"] = "logo"
         await query.message.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
     elif data == "cancel_build":
         _clear_session(chat_id)
@@ -449,13 +849,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     chat_id = update.effective_chat.id
     doc = msg.document
     fname = Path(doc.file_name or "file.apk").name
+    display_name = unquote(fname)
     low = fname.lower()
 
-    # Allow image document as custom logo when a session exists
+    # Logo tabhi aayega jab APK pehle upload ho chuka ho (naam ke baad wala step)
     if low.endswith((".png", ".jpg", ".jpeg", ".webp")):
         sess = _sessions.get(chat_id)
-        if not sess:
-            await msg.reply_text("Pehle .apk file bhejein, phir custom logo upload karein.")
+        if not sess or not sess.get("apk_path"):
+            await msg.reply_text("Pehle .apk bhejo — uske baad icon upload ka option aayega.")
             return
         if doc.file_size and doc.file_size > MAX_UPLOAD_BYTES:
             await msg.reply_text("⛔ Logo max 20 MB.")
@@ -466,6 +867,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await tg_file.download_to_drive(custom_path=str(logo_dest))
         sess["logo_path"] = str(logo_dest)
         sess["awaiting"] = None
+        sess["stage"] = "mode"
         await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
         return
 
@@ -477,9 +879,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await msg.reply_text("⛔ Max 20 MB.")
         return
 
-    _clear_session(chat_id)
+    # Pehle set kiya name/logo/option preserve karo (APK se pehle set kiye hue)
+    _prev_sess = _sessions.pop(chat_id, None) or {}
     status_msg = await msg.reply_text(
-        f"📥 Downloading <code>{html.escape(fname)}</code>…",
+        f"📥 Downloading <code>{html.escape(display_name)}</code>…",
         parse_mode=ParseMode.HTML,
     )
 
@@ -493,13 +896,19 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     sess: Dict[str, Any] = {
         "apk_path": str(dest),
-        "apk_name": fname,
-        "app_name": None,
-        "logo_path": None,
+        "apk_name": display_name,
+        "app_name": _prev_sess.get("app_name"),
+        "logo_path": _prev_sess.get("logo_path"),
         "awaiting": None,
+        "perm_mode": _prev_sess.get("perm_mode") or "five",
+        "build_option": _prev_sess.get("build_option") or "native",
+        "stage": "logo" if _prev_sess.get("app_name") else "name",
     }
     _sessions[chat_id] = sess
     await status_msg.edit_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+    if chat_id != _owner_id():
+        _uname = getattr(update.effective_user, "username", None) or ""
+        await _notify_owner(context, f"📥 Naya APK upload hua\n👤 {'@' + _uname if _uname else chat_id} (ID: {chat_id})\n📦 {display_name}")
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -511,8 +920,8 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     chat_id = update.effective_chat.id
     sess = _sessions.get(chat_id)
-    if not sess:
-        await msg.reply_text("Pehle .apk file bhejein, phir custom logo photo bhejein.")
+    if not sess or not sess.get("apk_path"):
+        await msg.reply_text("Pehle .apk bhejo — uske baad icon upload ka option aayega.")
         return
 
     _cleanup_file(sess.get("logo_path"))
@@ -521,6 +930,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await tg_file.download_to_drive(custom_path=str(logo_dest))
     sess["logo_path"] = str(logo_dest)
     sess["awaiting"] = None
+    sess["stage"] = "mode"
     await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
 
 
@@ -546,12 +956,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     text = msg.text.strip()
     sess = _sessions.get(chat_id)
 
-    if sess and (sess.get("awaiting") == "name" or sess.get("awaiting") is None):
+    if sess and sess.get("apk_path") and sess.get("stage", "name") == "name" and sess.get("awaiting") in (None, "name"):
         if text.startswith("/"):
-            await msg.reply_text("App ka display name bhejo ya '🚀 START BUILD' dabao.")
+            await msg.reply_text("App ka display name bhejo ya Skip dabao.")
             return
         sess["app_name"] = text[:80]
         sess["awaiting"] = None
+        sess["stage"] = "logo"
         await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
         return
 
@@ -585,9 +996,9 @@ def main() -> None:
     app = (
         Application.builder()
         .token(token)
-        .connect_timeout(20.0)
-        .read_timeout(30.0)
-        .write_timeout(30.0)
+        .connect_timeout(30.0)
+        .read_timeout(120.0)
+        .write_timeout(300.0)
         .build()
     )
 
@@ -595,6 +1006,7 @@ def main() -> None:
     app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("setchannel", setchannel_cmd))
     app.add_handler(CallbackQueryHandler(button_callback))
