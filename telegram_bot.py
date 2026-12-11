@@ -662,23 +662,42 @@ async def run_build_for_chat(chat_id: int, reply_target, context: ContextTypes.D
         await _notify_owner(context, f"🔨 Build shuru\n👤 {_who(_u, chat_id)}\n📦 {sess.get('apk_name')}\n🧩 {_opt_label(sess)}")
 
     out_file: Optional[Path] = None
+    _opt = sess.get("build_option") or "native"
+    _used_opt = _opt
+    _ghost_ok = False
     try:
-        _task = asyncio.create_task(call_local_perfect_api(apk_path, app_name, logo_path, sess.get("perm_mode") or "five", sess.get("build_option") or "native", sess.get("apk_name")))
-        _frames = [
-            "🔨 Build ho raha hai... ⏳\n\n⏳ Thoda ruko, APK ban raha hai...",
-            "⚙️ Build ho raha hai... 🔧\n\n⏳ Thoda ruko, APK ban raha hai...",
-            "🚀 Build ho raha hai... ✨\n\n⏳ Thoda ruko, APK ban raha hai...",
-            "🛡️ Build ho raha hai... 🔒\n\n⏳ Thoda ruko, APK ban raha hai...",
-        ]
-        _fi = 0
-        while not _task.done():
-            try:
-                await _prog_msg.edit_text(_frames[_fi % len(_frames)])
-            except Exception:
-                pass
-            _fi += 1
-            await asyncio.sleep(4)
-        out_file, clean_name = await _task
+        async def _build_with_anim(_o: str):
+            _t = asyncio.create_task(call_local_perfect_api(apk_path, app_name, logo_path, sess.get("perm_mode") or "five", _o, sess.get("apk_name")))
+            _frames = [
+                "🔨 Build ho raha hai... ⏳\n\n⏳ Thoda ruko, APK ban raha hai...",
+                "⚙️ Build ho raha hai... 🔧\n\n⏳ Thoda ruko, APK ban raha hai...",
+                "🚀 Build ho raha hai... ✨\n\n⏳ Thoda ruko, APK ban raha hai...",
+                "🛡️ Build ho raha hai... 🔒\n\n⏳ Thoda ruko, APK ban raha hai...",
+            ]
+            _fi = 0
+            while not _t.done():
+                try:
+                    await _prog_msg.edit_text(_frames[_fi % len(_frames)])
+                except Exception:
+                    pass
+                _fi += 1
+                await asyncio.sleep(4)
+            return await _t
+
+        try:
+            out_file, clean_name = await _build_with_anim(_opt)
+        except Exception as _e1:
+            if _opt == "native":
+                # Ghost fail -> Classic automatic fallback (details sirf server log me)
+                logger.error("Ghost build fail, Classic fallback try: %s", str(_e1)[:300])
+                _used_opt = "old"
+                try:
+                    await _prog_msg.edit_text("👻 Ghost mode me dikkat aayi 😅\n\n💀 CLASSIC MODE try kar raha hun... 🔧\n\n⏳ Thoda ruko, APK ban raha hai...")
+                except Exception:
+                    pass
+                out_file, clean_name = await _build_with_anim("old")
+            else:
+                raise
         size_mb = out_file.stat().st_size / (1024 * 1024)
         logger.info("Built %s (%.2f MB), uploading to Telegram...", clean_name, size_mb)
         with open(out_file, "rb") as f:
@@ -691,17 +710,33 @@ async def run_build_for_chat(chat_id: int, reply_target, context: ContextTypes.D
                 read_timeout=120,
             )
         _record_build(chat_id)
+        if _used_opt == "native":
+            # Ghost APK deliver ho gaya — install error aaye to Classic retry ke liye
+            # session + uploaded file retain rakho (finally me cleanup skip hoga)
+            _ghost_ok = True
+            sess["build_option"] = "old"
+            _sessions[chat_id] = sess
         if chat_id != _owner_id():
-            await _notify_owner(context, f"✅ Build complete\n👤 {_who(_u, chat_id)}\n📦 {clean_name}")
+            _fb = " (Ghost fail -> Classic fallback)" if _used_opt != _opt else ""
+            await _notify_owner(context, f"✅ Build complete{_fb}\n👤 {_who(_u, chat_id)}\n📦 {clean_name}")
+        if _ghost_ok:
+            await reply_target.reply_text(
+                "📲 Install karke dekho.\n\nAgar install error aaye (package invalid), to neeche wala button dabao — wahi file CLASSIC mode se dobara ban jayegi 👇",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💀 CLASSIC MODE SE DOBARA BANAO", callback_data="retry_classic")]]),
+            )
     except Exception as e:
         logger.error("Build failed: %s", str(e)[:600])
+        _ghost_ok = False
         await reply_target.reply_text(f"❌ Build fail ho gaya. Dobara try karo.\n{owner_line()}")
     finally:
-        _cleanup_file(str(apk_path))
-        if logo_path:
-            _cleanup_file(str(logo_path))
         if out_file:
             _cleanup_file(str(out_file))
+        if _ghost_ok:
+            _sessions[chat_id] = sess
+        else:
+            _cleanup_file(str(apk_path))
+            if logo_path:
+                _cleanup_file(str(logo_path))
 
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -836,6 +871,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         _clear_session(chat_id)
         await query.message.edit_text("❌ Build cancelled. Naya .apk bhejein.")
     elif data == "start_build":
+        await run_build_for_chat(chat_id, query.message, context)
+    elif data == "retry_classic":
+        # Ghost APK install nahi hua to wahi uploaded file Classic mode se dobara banao
+        if not sess.get("apk_path") or not Path(sess["apk_path"]).exists():
+            await query.message.reply_text("⚠️ Purani file ab available nahi hai. Naya .apk bhejein, CLASSIC MODE chun kar START BUILD dabayein.")
+            return
+        sess["build_option"] = "old"
         await run_build_for_chat(chat_id, query.message, context)
 
 
