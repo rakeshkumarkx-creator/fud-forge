@@ -35,8 +35,20 @@ git push origin main
 | `TELEGRAM_BOT_TOKEN` | BotFather wala token | Zaroori hai, iske bina bot nahi chalega |
 | `FORCE_JOIN_CHANNEL` | Tumhara channel ID, jaise `-1001234567890` | Optional — force join ke liye |
 | `FUD_OWNER` | `@fudkro` | Default hi hai, chaaho to rehne do |
+| `TMPDIR` | `/tmp/fud-data` | Bot ka users record (users.json) yahan save hoga — neeche volume wali step ke saath |
+| `FUD_KEYSTORE` | `/tmp/fud-data/fud_debug.keystore` | Signature key yahan save hogi — redeploy par bhi signature same rahegi, purani apps update ho jayengi |
 
 `FUD_API_URL` mat lagana — Dockerfile use khud set kar deta hai (bot aur panel ek hi container me hain).
+
+### 3.5 Volume lagao (users + signature pakka rakhne ke liye)
+
+Railway project → **Settings** → **Volumes** → **New Volume** → Mount Path me likho: `/tmp/fud-data`
+
+Is volume ki wajah se:
+- Users ka record (`users.json`) redeploy par bhi bacha rahega — sabka free trial / VIP waisa hi rahega
+- Signature keystore bachi rahegi — purani bani hui apps par nayi update install ho jayegi (signature change wala masla nahi ayega)
+
+> Build outputs (bani hui APKs) volume par nahi hain — redeploy par purane download links kaam nahi karenge. Users ko bani hui APK turant download karni hogi, jaise abhi karti hain.
 
 ### 4. Deploy dabao aur domain lo
 Deploy complete hone par Railway ek public link dega, jaise:
@@ -51,9 +63,8 @@ Ek token par ek hi bot chal sakta hai. Server par bot chalne lage to phone par c
 
 ## Dhyaan dene wali baatein
 
-- **Data reset:** Railway ka container reeedeploy par khali ho jata hai — matlab users ka record (`users.json`), free-build count aur signature keystore reset ho jayega. Har user ko phir se 1 free build milega, aur signature badalne se purani app uninstall karke nayi lagani padegi.
-  Pakka rakhna hai to VPS par volume lagana padega (neeche dekho).
-- **Option 2 (Ghost / native template):** Uske liye native compile chahiye (NDK) jo abhi is image me nahi hai. Server par **Option 1 (Classic)** chalega, Option 2 ke liye NDK wala bada image banana padega — batao to bana dunga.
+- **Data reset:** Railway ka container redeploy par khali ho jata hai. Upar wali **volume step (3.5)** lagayi hai to users record aur signature keystore pakke rahenge; volume nahi lagayi to har redeploy par users reset ho jayenge aur signature badal jayegi (purani apps par update nahi hoga, uninstall karke nayi lagani padegi).
+- **Option 2 (Ghost / native template):** Image me Android NDK hai (aarch64 clang), isliye Ghost bhi server par chalega. Pehli build thodi lambi hogi (NDK download hota hai, 5-15 minute lag sakta hai).
 - **Build fail ho to:** Railway me tumhara project → Deployments → Logs dekho. Zyadatar wajah token missing ya apktool/aapt2 download fail hona hai.
 
 ---
