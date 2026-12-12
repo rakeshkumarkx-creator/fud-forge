@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import aiohttp
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.ext import (
     Application,
@@ -168,6 +168,39 @@ async def _notify_owner(context, text: str) -> None:
         logger.warning("Owner notify fail (non-fatal): %s", e)
 
 
+_owner_cmds_set = False
+
+
+async def _apply_bot_commands(bot) -> None:
+    """Telegram '/' command menu set karo: public sabke liye, stats/activity sirf owner chat ke liye."""
+    global _owner_cmds_set
+    try:
+        await bot.set_my_commands([
+            BotCommand("start", "🚀 Bot shuru karo — account/panel kholo"),
+            BotCommand("help", "ℹ️ Help dekho"),
+            BotCommand("cancel", "❌ Cancel karo"),
+        ])
+    except Exception as e:
+        logger.warning("set_my_commands (public) fail: %s", e)
+    oid = _owner_id()
+    if oid and not _owner_cmds_set:
+        try:
+            await bot.set_my_commands([
+                BotCommand("start", "🚀 Bot shuru karo — account/panel kholo"),
+                BotCommand("help", "ℹ️ Help dekho"),
+                BotCommand("stats", "📊 Owner stats (sirf owner)"),
+                BotCommand("activity", "🕵️ User activity (sirf owner)"),
+                BotCommand("cancel", "❌ Cancel karo"),
+            ], scope=BotCommandScopeChat(chat_id=oid))
+            _owner_cmds_set = True
+        except Exception as e:
+            logger.warning("set_my_commands (owner) fail: %s", e)
+
+
+async def _post_init(app) -> None:
+    await _apply_bot_commands(app.bot)
+
+
 ACTIVITY_FILE = WORK_DIR / "activity.jsonl"
 _act_seen: Dict[str, float] = {}
 
@@ -192,6 +225,8 @@ async def _activity_observe(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         uname = getattr(user, "username", None) or ""
         if uid == _owner_id() or (uname and uname.lower() == OWNER.lstrip("@").lower()):
             _maybe_save_owner(uid, uname)
+            if not _owner_cmds_set:
+                await _apply_bot_commands(context.bot)
             return
         name = " ".join(p for p in [getattr(user, "first_name", None), getattr(user, "last_name", None)] if p)
         msg = update.effective_message
@@ -1101,7 +1136,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if sess and sess.get("apk_path") and sess.get("stage", "name") == "name" and sess.get("awaiting") in (None, "name"):
         if text.startswith("/"):
-            await msg.reply_text("App ka display name bhejo ya Skip dabao.")
+            await msg.reply_text("App ka display name bhejo ya Skip dabao.", reply_markup=_build_panel_keyboard(sess))
             return
         sess["app_name"] = text[:80]
         sess["awaiting"] = None
@@ -1110,10 +1145,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     if sess and sess.get("awaiting") == "logo":
-        await msg.reply_text("🖼️ Kripya logo ki image/photo bhejein, ya '🚀 START BUILD' dabao.")
+        await msg.reply_text("🖼️ Kripya logo ki image/photo bhejein, ya '🚀 START BUILD' dabao.", reply_markup=_build_panel_keyboard(sess))
         return
 
-    await msg.reply_text("📤 Target .apk file bhejo, ya /start dabao.")
+    _u = _ensure_user(chat_id, getattr(update.effective_user, "username", None) or "")
+    await msg.reply_text("📤 Target .apk file bhejo, ya neeche START dabao.", reply_markup=_account_keyboard(_u))
 
 
 def load_bot_token() -> str:
@@ -1142,6 +1178,7 @@ def main() -> None:
         .connect_timeout(30.0)
         .read_timeout(120.0)
         .write_timeout(300.0)
+        .post_init(_post_init)
         .build()
     )
 
