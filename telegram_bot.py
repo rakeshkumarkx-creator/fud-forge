@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import aiohttp
-from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update, WebAppInfo
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, MenuButtonCommands, ReplyKeyboardMarkup, Update, WebAppInfo
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.ext import (
     Application,
@@ -182,6 +182,24 @@ async def _apply_bot_commands(bot) -> None:
         ])
     except Exception as e:
         logger.warning("set_my_commands (public) fail: %s", e)
+    try:
+        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as e:
+        logger.warning("set_chat_menu_button fail: %s", e)
+    try:
+        await bot.set_my_short_description("🚀 APK Builder Bot — Ghost/Classic modes | 🎁 7 din FREE trial")
+    except Exception as e:
+        logger.warning("set_my_short_description fail: %s", e)
+    try:
+        await bot.set_my_description(
+            "👋 FUD APK Builder Bot\n\n"
+            "📦 Apna Target .apk bhejo → 👻 Ghost ya 💀 Classic mode chuno → 🚀 START BUILD dabao. Ready APK yahi milega.\n\n"
+            "🎁 Pehle 7 din FREE trial — unlimited builds\n"
+            f"💎 Uske baad VIP {VIP_PRICE_TEXT} — unlimited builds\n\n"
+            f"👨‍💻 Developer: {OWNER}"
+        )
+    except Exception as e:
+        logger.warning("set_my_description fail: %s", e)
     oid = _owner_id()
     if oid and not _owner_cmds_set:
         try:
@@ -858,6 +876,7 @@ async def run_build_for_chat(chat_id: int, reply_target, context: ContextTypes.D
                 document=f,
                 filename=clean_name,
                 caption=f"✅ {clean_name} Ready!\n{owner_line()}",
+                reply_markup=_main_keyboard(_u),
                 write_timeout=300,
                 read_timeout=120,
             )
@@ -879,7 +898,7 @@ async def run_build_for_chat(chat_id: int, reply_target, context: ContextTypes.D
     except Exception as e:
         logger.error("Build failed: %s", str(e)[:600])
         _ghost_ok = False
-        await reply_target.reply_text(f"❌ Build fail ho gaya. Dobara try karo.\n{owner_line()}")
+        await reply_target.reply_text(f"❌ Build fail ho gaya. Dobara try karo.\n{owner_line()}", reply_markup=_main_keyboard(_u))
     finally:
         if out_file:
             _cleanup_file(str(out_file))
@@ -1157,7 +1176,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if sess and sess.get("apk_path"):
                 await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
             else:
-                await _send_account(msg, update.effective_user)
+                _u = _ensure_user(chat_id, getattr(update.effective_user, "username", None) or "")
+                await msg.reply_text("📤 Apna Target .apk file yahan bhejein (max 20 MB).", reply_markup=_main_keyboard(_u))
             return
         if text == "ℹ️ HELP":
             await help_cmd(update, context)
