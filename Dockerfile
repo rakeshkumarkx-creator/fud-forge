@@ -38,7 +38,8 @@ RUN /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager "build-tools;36.0.0" "p
 # Android NDK (Ghost/native builder ke liye aarch64 clang)
 ENV ANDROID_NDK_ROOT=/opt/android-sdk/ndk/27.0.12077973
 RUN /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager "ndk;27.0.12077973" \
-    && ln -sf ${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang /usr/local/bin/aarch64-linux-android-clang \
+    && printf '#!/bin/sh\nexec /opt/android-sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang "$@"\n' > /usr/local/bin/aarch64-linux-android-clang \
+    && chmod +x /usr/local/bin/aarch64-linux-android-clang \
     || echo "NDK install fail - Ghost mode server par band rahega, Classic chalega"
 
 ENV PATH=$JAVA_HOME/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/build-tools/36.0.0:$PATH
