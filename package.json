@@ -14,7 +14,7 @@
   "dependencies": {
     "adm-zip": "^0.6.1",
     "jszip": "^3.10.1",
-    "next": "15.1.6",
+    "next": "^15.5.29",
     "node-forge": "^1.4.4",
     "react": "19.0.0",
     "react-dom": "19.0.0"
