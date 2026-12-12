@@ -638,6 +638,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _uid = update.effective_chat.id
     _is_new = str(_uid) not in _load_users()
     _clear_session(_uid)
+    _maybe_save_owner(_uid, getattr(update.effective_user, "username", None) or "")
+    await _apply_bot_commands(context.bot)
     await _send_account(update.message, update.effective_user)
     if _is_new and _owner_id() and _uid != _owner_id():
         await _notify_owner(context, f"🆕 Naya user bot par aaya\n👤 {_who(_get_user(_uid), _uid)}")
