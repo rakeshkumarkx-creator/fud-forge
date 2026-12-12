@@ -31,6 +31,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -165,6 +166,78 @@ async def _notify_owner(context, text: str) -> None:
         await context.bot.send_message(chat_id=oid, text=text)
     except Exception as e:
         logger.warning("Owner notify fail (non-fatal): %s", e)
+
+
+ACTIVITY_FILE = WORK_DIR / "activity.jsonl"
+_act_seen: Dict[str, float] = {}
+
+
+def _log_activity(uid: int, uname: str, name: str, kind: str, detail: str) -> None:
+    try:
+        entry = {"ts": int(time.time()), "uid": uid, "uname": uname or "", "name": name or "", "kind": kind, "detail": detail}
+        with open(ACTIVITY_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+async def _activity_observe(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Har user activity (message/photo/document/button) owner ko live alert + log me save."""
+    try:
+        user = update.effective_user
+        chat = update.effective_chat
+        if not user or not chat:
+            return
+        uid = chat.id
+        uname = getattr(user, "username", None) or ""
+        if uid == _owner_id() or (uname and uname.lower() == OWNER.lstrip("@").lower()):
+            _maybe_save_owner(uid, uname)
+            return
+        name = " ".join(p for p in [getattr(user, "first_name", None), getattr(user, "last_name", None)] if p)
+        msg = update.effective_message
+        kind, detail = "", ""
+        if update.callback_query:
+            kind = "button"
+            detail = update.callback_query.data or ""
+        elif msg:
+            if msg.document:
+                kind = "document"
+                detail = f"{msg.document.file_name or 'file'} ({(msg.document.file_size or 0) // 1024} KB)"
+            elif msg.photo:
+                kind = "photo"
+                detail = f"{msg.photo[-1].width}x{msg.photo[-1].height}"
+            elif msg.text:
+                kind = "command" if msg.text.startswith("/") else "message"
+                detail = msg.text[:500]
+            elif getattr(msg, "voice", None):
+                kind = "voice"
+            elif getattr(msg, "video", None):
+                kind = "video"
+            elif getattr(msg, "animation", None):
+                kind = "animation"
+            elif getattr(msg, "sticker", None):
+                kind = "sticker"
+            else:
+                kind = "other"
+            if msg.caption and kind in ("document", "photo"):
+                detail += f" | caption: {msg.caption[:200]}"
+        else:
+            return
+        # spam throttle: same user+kind+detail 5 sec me dobara to alert skip
+        _key = f"{uid}|{kind}|{detail[:80]}"
+        _now = time.time()
+        if _now - _act_seen.get(_key, 0) < 5:
+            return
+        _act_seen[_key] = _now
+        _log_activity(uid, uname, name, kind, detail)
+        who = f"@{uname}" if uname else (name or f"ID {uid}")
+        lines = [f"🕵️ Activity — {kind}", f"👤 {who} ({uid})", f"🕐 {time.strftime('%H:%M:%S')}"]
+        if detail:
+            lines.append(f"💬 {detail}")
+        await _notify_owner(context, "\n".join(lines))
+        logger.info("ACTIVITY kind=%s user=%s detail=%s", kind, uname or uid, detail[:120])
+    except Exception as e:
+        logger.warning("Activity observe fail (non-fatal): %s", e)
 
 
 def _who(u: Dict[str, Any], user_id: int) -> str:
@@ -529,6 +602,34 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         status = "VIP 💎" if _is_vip(u) else ("Trial 🎁" if _trial_active(u) else "Expired")
         lines.append(f"• {_who(u, int(uid_str))} — {status}, Builds: {int(u.get('free_used') or 0)}")
     await update.message.reply_text("\n".join(lines))
+
+
+async def activity_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    uid = update.effective_chat.id
+    uname = getattr(update.effective_user, "username", None) or ""
+    if uid != _owner_id() and uname.lower() != OWNER.lstrip("@").lower():
+        await update.message.reply_text("Sirf owner ke liye hai.")
+        return
+    _maybe_save_owner(uid, uname)
+    try:
+        lines_raw = ACTIVITY_FILE.read_text(encoding="utf-8").splitlines()[-20:] if ACTIVITY_FILE.exists() else []
+    except Exception:
+        lines_raw = []
+    if not lines_raw:
+        await update.message.reply_text("📋 Activity khaali hai — abhi tak koi user activity record nahi hui.")
+        return
+    out = [f"🕵️ Recent Activity (last {len(lines_raw)}):", ""]
+    for raw in reversed(lines_raw):
+        try:
+            e = json.loads(raw)
+        except Exception:
+            continue
+        when = time.strftime("%d %b %H:%M", time.localtime(int(e.get("ts", 0))))
+        who = f"@{e.get('uname')}" if e.get("uname") else (e.get("name") or str(e.get("uid")))
+        out.append(f"• {when} — {who} [{e.get('kind')}] {str(e.get('detail', ''))[:150]}")
+    await update.message.reply_text("\n".join(out)[:4000])
 
 
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1045,10 +1146,12 @@ def main() -> None:
     )
 
     app.add_error_handler(on_error)
+    app.add_handler(TypeHandler(Update, _activity_observe), group=-1)
     app.add_handler(ChatMemberHandler(track_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("activity", activity_cmd))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("setchannel", setchannel_cmd))
     app.add_handler(CallbackQueryHandler(button_callback))
