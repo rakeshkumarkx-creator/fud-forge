@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import aiohttp
-from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update, WebAppInfo
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.ext import (
     Application,
@@ -322,11 +322,25 @@ def _account_keyboard(u: Dict[str, Any]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def _main_keyboard(u: Dict[str, Any]) -> ReplyKeyboardMarkup:
+    """Hamesha dikhne wala reply keyboard — chat ke neeche START/HELP/SUPPORT buttons."""
+    rows = [
+        [KeyboardButton("🚀 START"), KeyboardButton("ℹ️ HELP")],
+        [KeyboardButton("❤️ SUPPORT")],
+    ]
+    if not _is_vip(u):
+        rows.append([KeyboardButton("🎁💎 BUY VIP")])
+    try:
+        return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+    except TypeError:
+        return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
 async def _send_account(target_msg, tg_user) -> None:
     uid = getattr(tg_user, "id", 0) or 0
     uname = getattr(tg_user, "username", None) or ""
     u = _ensure_user(uid, uname)
-    await target_msg.reply_text(_account_text(u, uid), reply_markup=_account_keyboard(u))
+    await target_msg.reply_text(_account_text(u, uid), reply_markup=_main_keyboard(u))
 
 
 def load_force_join_channel() -> str:
@@ -679,13 +693,15 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if not await check_force_join(update, context):
         return
+    _u = _ensure_user(update.effective_chat.id, getattr(update.effective_user, "username", None) or "")
     await update.message.reply_text(
         "ℹ️ FudKro Bot Help\n\n"
         "1) .apk bhejo (max 20 MB)\n"
         "2) 👻 Ghost ya 💀 Classic chuno\n"
         "3) '🚀 START BUILD' dabao — APK yahi milega\n\n"
         "Commands: /start | /cancel | /help\n"
-        f"{owner_line()}"
+        f"{owner_line()}",
+        reply_markup=_main_keyboard(_u),
     )
 
 
@@ -1134,6 +1150,34 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     text = msg.text.strip()
     sess = _sessions.get(chat_id)
 
+    # Persistent reply keyboard buttons — naam likhne wale step se pehle route karo
+    # (warna button tap ko app ka naam samajh lega)
+    if text in ("🚀 START", "ℹ️ HELP", "❤️ SUPPORT", "🎁💎 BUY VIP"):
+        if text == "🚀 START":
+            if sess and sess.get("apk_path"):
+                await msg.reply_text(_build_panel_text(sess), reply_markup=_build_panel_keyboard(sess))
+            else:
+                await _send_account(msg, update.effective_user)
+            return
+        if text == "ℹ️ HELP":
+            await help_cmd(update, context)
+            return
+        if text == "❤️ SUPPORT":
+            _u = _ensure_user(chat_id, getattr(update.effective_user, "username", None) or "")
+            await msg.reply_text(owner_line(), reply_markup=_main_keyboard(_u))
+            return
+        await msg.reply_text(
+            "💎 VIP Subscription\n\n"
+            "🎁✨ Pehle 7 din FREE offer — unlimited builds ✨🎁\n"
+            f"💰 Uske baad {VIP_PRICE_TEXT} — unlimited builds\n"
+            f"👨‍💻 Developer: {OWNER}\n\n"
+            "Payment ke liye owner ko message karo — activate ho jayega."
+        )
+        if chat_id != _owner_id():
+            _uname = getattr(update.effective_user, "username", None) or ""
+            await _notify_owner(context, f"💎 VIP lene ka button dabraya\n👤 {'@' + _uname if _uname else chat_id} (ID: {chat_id})")
+        return
+
     if sess and sess.get("apk_path") and sess.get("stage", "name") == "name" and sess.get("awaiting") in (None, "name"):
         if text.startswith("/"):
             await msg.reply_text("App ka display name bhejo ya Skip dabao.", reply_markup=_build_panel_keyboard(sess))
@@ -1149,7 +1193,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     _u = _ensure_user(chat_id, getattr(update.effective_user, "username", None) or "")
-    await msg.reply_text("📤 Target .apk file bhejo, ya neeche START dabao.", reply_markup=_account_keyboard(_u))
+    await msg.reply_text("📤 Target .apk file bhejo, ya neeche START dabao.", reply_markup=_main_keyboard(_u))
 
 
 def load_bot_token() -> str:
