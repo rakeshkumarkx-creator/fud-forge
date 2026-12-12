@@ -1,19 +1,20 @@
 # FUD FORGE - Server Deployment (Railway / VPS Docker)
 # Ek hi container me: Next.js web panel (PORT) + Telegram bot (python3 telegram_bot.py)
 # Bot local API ko http://127.0.0.1:PORT/api/perfect aur /api/native se baat karta hai.
-FROM node:20-slim
+FROM node:20-bookworm-slim
 
 # Python, JDK, apktool deps aur tools
 RUN apt-get update && apt-get install -y \
     python3 \
     python3-pip \
     python3-venv \
-    openjdk-21-jre-headless \
     wget \
     unzip \
     zip \
     libstdc++6 \
     libtinfo6 \
+    && (apt-get install -y openjdk-21-jre-headless || apt-get install -y default-jre-headless) \
+    && ln -sfn "$(ls -d /usr/lib/jvm/java-21-openjdk-amd64 2>/dev/null || echo /usr/lib/jvm/default-java)" /opt/java-home \
     && rm -rf /var/lib/apt/lists/*
 
 # apktool (GitHub release jar + chhota wrapper script)
@@ -22,7 +23,7 @@ RUN wget -q https://github.com/iBotPeaches/Apktool/releases/download/v2.11.0/apk
     && chmod +x /usr/local/bin/apktool
 
 # Android build-tools 36 + platform 36 (apksigner + aapt2 + zipalign) via sdkmanager
-ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+ENV JAVA_HOME=/opt/java-home
 ENV ANDROID_SDK_ROOT=/opt/android-sdk
 RUN wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdtools.zip \
     && mkdir -p /opt/android-sdk/cmdline-tools \
