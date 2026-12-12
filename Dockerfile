@@ -57,7 +57,7 @@ WORKDIR /app
 COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* .npmrc* ./
 
 # pnpm install
-RUN npm install -g pnpm@9 && pnpm install --allow-build=sharp --config.dangerously-allow-all-builds=true || pnpm install --allow-build=sharp
+RUN npm install -g pnpm@latest && pnpm install --frozen-lockfile
 
 # Baaki poora app
 COPY . .
